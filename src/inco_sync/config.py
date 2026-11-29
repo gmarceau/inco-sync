@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Guillaume Marceau
 """Layered settings: config/default.yml overlaid by config/local.yml.
 
 `default.yml` is committed and holds the project's defaults. `local.yml` is

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Guillaume Marceau
 """Command-line interface for inco-sync."""
 
 from __future__ import annotations

@@ -1,5 +1,7 @@
 # inco-sync
 
+[![REUSE status](https://api.reuse.software/badge/github.com/gmarceau/inco-sync)](https://api.reuse.software/info/github.com/gmarceau/inco-sync)
+
 Keep ECA's [Inco](https://platform.inco.ai) provider model list in sync with Inco's live catalog.
 
 Inco restructures its catalog now and then — models get added, removed or renamed (e.g. the

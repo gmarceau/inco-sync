@@ -1,0 +1,9 @@
+version = 1
+SPDX-PackageName = "inco-sync"
+SPDX-PackageDownloadLocation = "https://github.com/gmarceau/inco-sync"
+
+[[annotations]]
+path = ["py.typed", "uv.lock", "pyproject.toml", "README.md"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Guillaume Marceau"
+SPDX-License-Identifier = "GPL-3.0-or-later"

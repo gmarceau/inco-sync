@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Guillaume Marceau
 # inco-sync defaults. config/local.yml (gitignored) overrides any key, per key:
 # effective value = ChainMap(local.yml, default.yml), CLI flags win over both.
 eca_config_path: ~/.config/eca/config.json
