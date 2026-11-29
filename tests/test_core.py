@@ -68,15 +68,130 @@ def test_parse_catalog_rejects_bad_payloads() -> None:
 
 
 def test_parse_catalog_rejects_invalid_entries() -> None:
-    missing_id: object = {"data": [{"pricing": {"input": 1.0}}]}
+    missing_id: object = {
+        "data": [{"name": "X", "mode": "standard", "context_length": 8, "pricing": {}}]
+    }
     with pytest.raises(core.SyncError):
         core.parse_catalog(missing_id)
-    bad_price: object = {"data": [{"id": "x", "pricing": {"input": {"deep": "dict"}}}]}
+    bad_price: object = {
+        "data": [
+            {
+                "id": "x",
+                "name": "X",
+                "mode": "standard",
+                "context_length": 8,
+                "pricing": {"input": {"deep": "dict"}},
+            }
+        ]
+    }
     with pytest.raises(core.SyncError):
         core.parse_catalog(bad_price)
-    bad_efforts: object = {"data": [{"id": "x", "reasoning": {"efforts": {"supported": 3}}}]}
+    bad_efforts: object = {
+        "data": [
+            {
+                "id": "x",
+                "name": "X",
+                "mode": "standard",
+                "context_length": 8,
+                "reasoning": {"efforts": {"supported": 3}},
+            }
+        ]
+    }
     with pytest.raises(core.SyncError):
         core.parse_catalog(bad_efforts)
+
+
+def test_parse_catalog_rejects_constraint_violations() -> None:
+    empty_id: object = {
+        "data": [{"id": "", "name": "X", "mode": "standard", "context_length": 8, "pricing": {}}]
+    }
+    with pytest.raises(core.SyncError):
+        core.parse_catalog(empty_id)
+    negative_price: object = {
+        "data": [
+            {
+                "id": "x",
+                "name": "X",
+                "mode": "standard",
+                "context_length": 8,
+                "pricing": {"input": -1.0},
+            }
+        ]
+    }
+    with pytest.raises(core.SyncError):
+        core.parse_catalog(negative_price)
+    zero_context: object = {
+        "data": [{"id": "x", "name": "X", "mode": "standard", "context_length": 0, "pricing": {}}]
+    }
+    with pytest.raises(core.SyncError):
+        core.parse_catalog(zero_context)
+
+
+def test_parse_catalog_rejects_duplicate_ids() -> None:
+    entry: object = {
+        "id": "x",
+        "name": "X",
+        "mode": "standard",
+        "context_length": 8,
+        "pricing": {"input": 1.0},
+    }
+    payload: object = {"data": [entry, entry]}
+    with pytest.raises(core.SyncError):
+        core.parse_catalog(payload)
+
+
+def test_parse_catalog_rejects_renamed_price_key() -> None:
+    """A price-key rename by Inco must raise, not silently yield None prices."""
+    renamed: object = {
+        "data": [
+            {
+                "id": "x",
+                "name": "X",
+                "mode": "standard",
+                "context_length": 8,
+                "pricing": {"prompt_tokens": 1.0},
+            }
+        ]
+    }
+    with pytest.raises(core.SyncError):
+        core.parse_catalog(renamed)
+
+
+def test_parse_catalog_accepts_integer_json_prices() -> None:
+    """JSON numbers without a decimal point arrive as ints; they are prices too."""
+    payload: object = {
+        "data": [
+            {
+                "id": "x",
+                "name": "X",
+                "mode": "standard",
+                "context_length": 8,
+                "pricing": {"input": 1, "output": 2},
+            }
+        ]
+    }
+    model = core.parse_catalog(payload)[0]
+    assert model.input_price == 1.0
+    assert model.output_price == 2.0
+    assert model.price_label() == "$1.00/$2.00/1M"
+
+
+def test_null_and_missing_efforts_share_the_empty_encoding() -> None:
+    base: dict[str, object] = {
+        "id": "x",
+        "name": "X",
+        "mode": "standard",
+        "context_length": 8,
+        "pricing": {},
+    }
+    null_efforts = {**base, "reasoning": {"efforts": None}}
+    model = core.parse_catalog({"data": [null_efforts]})[0]
+    assert model.efforts == ()
+    assert model.reasoning.efforts.supported == ()
+    missing_reasoning = core.parse_catalog({"data": [dict(base)]})[0]
+    assert missing_reasoning.efforts == ()
+    assert missing_reasoning.reasoning.efforts.supported == ()
+    assert model.model_dump(mode="json")["reasoning"] == {"efforts": {"supported": []}}
 
 
 def test_load_entries_alias_and_settings() -> None:
@@ -188,22 +303,45 @@ def test_urls() -> None:
 
 def test_catalog_changes() -> None:
     old = [
-        core.CatalogModel(id="a", name="A", pricing=core.Pricing(input=1.0, output=2.0)),
-        core.CatalogModel(id="gone", name="G", pricing=core.Pricing(input=1.0, output=2.0)),
+        core.CatalogModel(
+            id="a",
+            name="A",
+            mode="standard",
+            context_length=8,
+            pricing=core.Pricing(input=1.0, output=2.0),
+        ),
+        core.CatalogModel(
+            id="gone",
+            name="G",
+            mode="standard",
+            context_length=8,
+            pricing=core.Pricing(input=1.0, output=2.0),
+        ),
     ]
     new = [
-        core.CatalogModel(id="a", name="A", pricing=core.Pricing(input=1.5, output=2.0)),
         core.CatalogModel(
-            id="b", name="B", mode="fast", pricing=core.Pricing(input=0.1, output=0.2)
+            id="a",
+            name="A",
+            mode="standard",
+            context_length=8,
+            pricing=core.Pricing(input=1.5, output=2.0),
+        ),
+        core.CatalogModel(
+            id="b",
+            name="B",
+            mode="fast",
+            context_length=8,
+            pricing=core.Pricing(input=0.1, output=0.2),
         ),
     ]
     change = core.catalog_changes(old, new)
     assert change is not None
     assert [model.id for model in change.added] == ["b"]
     assert change.removed == ("gone",)
-    assert [(c.id, c.before, c.after) for c in change.price_changes] == [
-        ("a", (1.0, 2.0), (1.5, 2.0))
-    ]
+    assert [
+        (c.id, c.input_before, c.output_before, c.input_after, c.output_after)
+        for c in change.price_changes
+    ] == [("a", 1.0, 2.0, 1.5, 2.0)]
     assert core.catalog_changes(None, new) is None
 
 
@@ -213,9 +351,29 @@ def test_state_roundtrip(tmp_path: Path) -> None:
     core.save_state(state, catalog)
     loaded = core.load_state(state)
     assert loaded is not None
-    assert loaded.models == catalog
-    assert loaded.fetched_at
+    assert loaded.models == tuple(catalog)
+    assert loaded.fetched_at.tzinfo is not None
     assert core.load_state(tmp_path / "missing.json") is None
     corrupt = tmp_path / "corrupt.json"
     corrupt.write_text("not json", encoding="utf-8")
     assert core.load_state(corrupt) is None
+
+
+def test_load_state_accepts_legacy_string_timestamp(tmp_path: Path) -> None:
+    """Older state files stored fetched_at as a naive ISO string."""
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(
+        json.dumps({"fetched_at": "2026-11-29T12:34:56", "models": []}), encoding="utf-8"
+    )
+    loaded = core.load_state(legacy)
+    assert loaded is not None
+    assert loaded.fetched_at.tzinfo is not None
+
+
+def test_load_state_rejects_garbage_timestamp(tmp_path: Path) -> None:
+    """A garbage timestamp fails validation: first-run semantics (no changes)."""
+    garbage = tmp_path / "garbage.json"
+    garbage.write_text(
+        json.dumps({"fetched_at": "yesterday, roughly", "models": []}), encoding="utf-8"
+    )
+    assert core.load_state(garbage) is None

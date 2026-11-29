@@ -9,11 +9,12 @@ import shutil
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 _FILE_REF = re.compile(r"^\$\{file:(?P<path>[^}]+)\}$")
 _ENV_REF = re.compile(r"^\$\{env:(?P<name>[^}]+)\}$")
@@ -31,43 +32,71 @@ class SyncError(CLIError):
 
 
 class Pricing(BaseModel):
-    """The `pricing` block of a /v1/models entry; prices are USD per 1M tokens."""
+    """The `pricing` block of a /v1/models entry; prices are USD per 1M tokens.
 
-    model_config = ConfigDict(frozen=True)
+    Strict and closed: a renamed price key fails validation (`extra="forbid"`)
+    instead of silently yielding `None` prices. JSON numbers without a decimal
+    point arrive as Python ints, so ints are widened to floats; strings and
+    bools are still rejected.
+    """
 
-    input: float | None = None
-    cached_input: float | None = None
-    output: float | None = None
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    input: float | None = Field(default=None, ge=0)
+    cached_input: float | None = Field(default=None, ge=0)
+    output: float | None = Field(default=None, ge=0)
+
+    @field_validator("input", "cached_input", "output", mode="before")
+    @classmethod
+    def _json_number(cls, value: object) -> object:
+        return float(value) if isinstance(value, int) and not isinstance(value, bool) else value
 
 
 class Efforts(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    """The `efforts` block of a `reasoning` entry; `supported` is ordered."""
+
+    model_config = ConfigDict(frozen=True, strict=True)
 
     supported: tuple[str, ...] = ()
 
+    @field_validator("supported", mode="before")
+    @classmethod
+    def _json_array(cls, value: object) -> object:
+        return tuple(value) if isinstance(value, list) else value
+
 
 class Reasoning(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    """The `reasoning` block of a catalog entry; no block means no efforts."""
 
-    efforts: Efforts | None = None
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    efforts: Efforts = Field(default_factory=Efforts)
+
+    @field_validator("efforts", mode="before")
+    @classmethod
+    def _null_efforts(cls, value: object) -> object:
+        return {} if value is None else value
 
 
 class CatalogModel(BaseModel):
     """One entry of Inco's /v1/models catalog, validated by pydantic.
 
     Inco reshaping this payload is the failure mode this tool exists for, so
-    parsing is strict: a shape change raises instead of silently producing
-    `None` prices. Flattened accessors (`input_price`, `efforts`, ...) keep the
-    rest of the code free of nested lookups.
+    parsing is strict: the fields every entry carries are required, values are
+    constrained, and the `pricing` block is closed, so a shape change raises
+    instead of silently producing `None` prices. Entries carry extra keys
+    (`object`, `owned_by`, ...) which are ignored. Flattened accessors
+    (`input_price`, `efforts`, ...) keep the rest of the code free of nested
+    lookups.
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, strict=True)
 
-    id: str
-    name: str = ""
-    mode: str = "standard"
-    context_length: int | None = None
-    pricing: Pricing = Field(default_factory=Pricing)
+    id: str = Field(min_length=1)
+    name: str
+    mode: str
+    context_length: int = Field(ge=1)
+    pricing: Pricing
     reasoning: Reasoning = Field(default_factory=Reasoning)
 
     @property
@@ -88,7 +117,7 @@ class CatalogModel(BaseModel):
 
     @property
     def efforts(self) -> tuple[str, ...]:
-        return self.reasoning.efforts.supported if self.reasoning.efforts is not None else ()
+        return self.reasoning.efforts.supported
 
     def price_label(self) -> str:
         if self.input_price is None or self.output_price is None:
@@ -106,6 +135,11 @@ def parse_catalog(payload: object) -> list[CatalogModel]:
         models = [CatalogModel.model_validate(entry) for entry in data]
     except ValidationError as error:
         raise SyncError(f"catalog entry failed validation: {error}") from error
+    seen: set[str] = set()
+    for model in models:
+        if model.id in seen:
+            raise SyncError(f"catalog lists model id {model.id!r} more than once")
+        seen.add(model.id)
     if not models:
         raise SyncError("catalog response lists no models")
     return models
@@ -358,15 +392,31 @@ class CatalogState(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    fetched_at: str
-    models: list[CatalogModel]
+    fetched_at: datetime
+    models: tuple[CatalogModel, ...]
+
+    @field_validator("fetched_at", mode="before")
+    @classmethod
+    def _coerce_fetched_at(cls, value: object) -> object:
+        """Accept ISO strings from older state files; always yield UTC-aware."""
+        if isinstance(value, str):
+            parsed = datetime.fromisoformat(value)
+        elif isinstance(value, datetime):
+            parsed = value
+        else:
+            return value
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
 
 
 @dataclass(frozen=True)
 class PriceChange:
+    """One model whose input/output prices changed since the last run."""
+
     id: str
-    before: tuple[float | None, float | None]
-    after: tuple[float | None, float | None]
+    input_before: float | None
+    output_before: float | None
+    input_after: float | None
+    output_after: float | None
 
 
 @dataclass(frozen=True)
@@ -388,16 +438,14 @@ def load_state(state_path: Path) -> CatalogState | None:
 
 def save_state(state_path: Path, catalog: list[CatalogModel]) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state = CatalogState(
-        fetched_at=datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), models=catalog
-    )
+    state = CatalogState(fetched_at=datetime.now(UTC), models=tuple(catalog))
     state_path.write_text(
         json.dumps(state.model_dump(mode="json"), indent=2) + "\n", encoding="utf-8"
     )
 
 
 def catalog_changes(
-    previous: list[CatalogModel] | None, current: list[CatalogModel]
+    previous: Sequence[CatalogModel] | None, current: Sequence[CatalogModel]
 ) -> CatalogChange | None:
     if previous is None:
         return None
@@ -412,8 +460,10 @@ def catalog_changes(
             price_changes.append(
                 PriceChange(
                     id=model.id,
-                    before=(old.input_price, old.output_price),
-                    after=(model.input_price, model.output_price),
+                    input_before=old.input_price,
+                    output_before=old.output_price,
+                    input_after=model.input_price,
+                    output_after=model.output_price,
                 )
             )
     return CatalogChange(

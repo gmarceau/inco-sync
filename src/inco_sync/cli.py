@@ -144,8 +144,10 @@ class CheckApp(CommonApp):
                     "price_changes": [
                         {
                             "id": change.id,
-                            "before": change.before,
-                            "after": change.after,
+                            "input_before": change.input_before,
+                            "output_before": change.output_before,
+                            "input_after": change.input_after,
+                            "output_after": change.output_after,
                         }
                         for change in changes.price_changes
                     ],
@@ -168,20 +170,25 @@ class CheckApp(CommonApp):
             if changes is not None and (
                 changes.added or changes.removed or changes.price_changes
             ):
-                print(f"\ncatalog changes since last check ({fetched_at or 'time unknown'}):")
+                when = (
+                    fetched_at.strftime("%Y-%m-%d %H:%M:%S %Z")
+                    if fetched_at is not None
+                    else "time unknown"
+                )
+                print(f"\ncatalog changes since last check ({when}):")
                 for model in changes.added:
                     print(f"  + {model.id}")
                 for model_id in changes.removed:
                     print(f"  - {model_id}")
                 for change in changes.price_changes:
                     parts = []
-                    if change.before[0] != change.after[0]:
+                    if change.input_before != change.input_after:
                         parts.append(
-                            f"input {_fmt_price(change.before[0])} -> {_fmt_price(change.after[0])}"
+                            f"input {_fmt_price(change.input_before)} -> {_fmt_price(change.input_after)}"
                         )
-                    if change.before[1] != change.after[1]:
+                    if change.output_before != change.output_after:
                         parts.append(
-                            f"output {_fmt_price(change.before[1])} -> {_fmt_price(change.after[1])}"
+                            f"output {_fmt_price(change.output_before)} -> {_fmt_price(change.output_after)}"
                         )
                     print(f"  ~ {change.id} " + ", ".join(parts))
         return EXIT_OK if drift.clean else EXIT_DRIFT
