@@ -18,7 +18,8 @@ EXIT_ERROR = 2
 class IncoSyncApp(cli.Application):
     """Keep ECA's inco provider models in sync with Inco's live catalog.
 
-    exit codes: 0 = clean, 1 = drift (dead entries / failed pings), 2 = error
+    exit codes: 0 = clean, 1 = drift (dead entries / failed pings),
+    2 = error (CLIError printed to stderr by the top-level entry point)
     """
 
     VERSION = "0.1.0"
@@ -106,19 +107,15 @@ class CheckApp(CommonApp):
     json_output = cli.Flag("--json", help="Machine-readable JSON output")
 
     def main(self) -> int:
-        try:
-            _, _, _, entries, api_key, base_url = self._resolve()
-            catalog = core.fetch_catalog(base_url, api_key, self._timeout())
-            drift = core.diff(entries, catalog)
-            state_path = self._state_path()
-            state = core.load_state(state_path)
-            previous = state.models if state is not None else None
-            changes = core.catalog_changes(previous, catalog)
-            fetched_at = state.fetched_at if state is not None else None
-            core.save_state(state_path, catalog)
-        except core.SyncError as error:
-            print(f"error: {error}", file=sys.stderr)
-            return EXIT_ERROR
+        _, _, _, entries, api_key, base_url = self._resolve()
+        catalog = core.fetch_catalog(base_url, api_key, self._timeout())
+        drift = core.diff(entries, catalog)
+        state_path = self._state_path()
+        state = core.load_state(state_path)
+        previous = state.models if state is not None else None
+        changes = core.catalog_changes(previous, catalog)
+        fetched_at = state.fetched_at if state is not None else None
+        core.save_state(state_path, catalog)
 
         if self.json_output:
             report: object = {
@@ -197,15 +194,11 @@ class FixApp(CommonApp):
     no_add = cli.Flag("--no-add", help="Only remove dead entries; do not add new models")
 
     def main(self) -> int:
-        try:
-            config_path, provider_name, _, entries, api_key, base_url = self._resolve()
-            catalog = core.fetch_catalog(base_url, api_key, self._timeout())
-            drift = core.diff(entries, catalog)
-            plan = core.plan_fix(drift, add_missing=not self.no_add)
-            core.save_state(self._state_path(), catalog)
-        except core.SyncError as error:
-            print(f"error: {error}", file=sys.stderr)
-            return EXIT_ERROR
+        config_path, provider_name, _, entries, api_key, base_url = self._resolve()
+        catalog = core.fetch_catalog(base_url, api_key, self._timeout())
+        drift = core.diff(entries, catalog)
+        plan = core.plan_fix(drift, add_missing=not self.no_add)
+        core.save_state(self._state_path(), catalog)
 
         if plan.empty:
             print("nothing to do: config matches the catalog")
@@ -244,17 +237,9 @@ class PingApp(CommonApp):
     )
 
     def main(self) -> int:
-        try:
-            _, _, _, entries, api_key, base_url = self._resolve()
-        except core.SyncError as error:
-            print(f"error: {error}", file=sys.stderr)
-            return EXIT_ERROR
+        _, _, _, entries, api_key, base_url = self._resolve()
         if api_key is None:
-            print(
-                "error: no API key resolved (ping needs authenticated requests)",
-                file=sys.stderr,
-            )
-            return EXIT_ERROR
+            raise core.CLIError("no API key resolved (ping needs authenticated requests)")
 
         selected = entries
         if self.models:
@@ -263,8 +248,7 @@ class PingApp(CommonApp):
                 entry for entry in entries if entry.key in wanted or entry.model_name in wanted
             ]
         if not selected:
-            print("error: no matching entries", file=sys.stderr)
-            return EXIT_ERROR
+            raise core.CLIError("no matching entries")
 
         failures = 0
         for entry in selected:
@@ -309,11 +293,7 @@ class CatalogApp(CommonApp):
             base_url = core.provider_url(eca_config, provider_name)
         if base_url is None:
             base_url = settings.base_url
-        try:
-            catalog = core.fetch_catalog(base_url, api_key, self._timeout())
-        except core.SyncError as error:
-            print(f"error: {error}", file=sys.stderr)
-            return EXIT_ERROR
+        catalog = core.fetch_catalog(base_url, api_key, self._timeout())
 
         if self.json_output:
             payload: object = [model.model_dump(mode="json") for model in catalog]
@@ -326,7 +306,11 @@ class CatalogApp(CommonApp):
 
 
 def main() -> None:
-    IncoSyncApp.run()
+    try:
+        IncoSyncApp.run()
+    except core.CLIError as error:
+        print(f"error: {error}", file=sys.stderr)
+        sys.exit(EXIT_ERROR)
 
 
 if __name__ == "__main__":

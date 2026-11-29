@@ -44,46 +44,46 @@ def test_empty_local_yml_is_no_override(tmp_path: Path) -> None:
 
 
 def test_missing_or_empty_default_raises(tmp_path: Path) -> None:
-    with pytest.raises(core.SyncError):
+    with pytest.raises(config.ConfigError):
         config.load_settings(tmp_path)
     write(tmp_path, "default.yml", "# only a comment\n")
-    with pytest.raises(core.SyncError):
+    with pytest.raises(config.ConfigError):
         config.load_settings(tmp_path)
 
 
 def test_non_mapping_yml_raises(tmp_path: Path) -> None:
     write(tmp_path, "default.yml", "- a\n- b\n")
-    with pytest.raises(core.SyncError):
+    with pytest.raises(config.ConfigError):
         config.load_settings(tmp_path)
 
 
 def test_missing_required_key_raises(tmp_path: Path) -> None:
     write(tmp_path, "default.yml", "provider: inco\n")
-    with pytest.raises(core.SyncError):
+    with pytest.raises(config.ConfigError):
         config.load_settings(tmp_path)
 
 
 def test_wrong_type_raises(tmp_path: Path) -> None:
     write(tmp_path, "default.yml", DEFAULTS)
     write(tmp_path, "local.yml", "provider: 3\n")
-    with pytest.raises(core.SyncError):
+    with pytest.raises(config.ConfigError):
         config.load_settings(tmp_path)
     write(tmp_path, "local.yml", "timeout: abc\n")
-    with pytest.raises(core.SyncError):
+    with pytest.raises(config.ConfigError):
         config.load_settings(tmp_path)
 
 
 def test_non_positive_timeout_raises(tmp_path: Path) -> None:
     write(tmp_path, "default.yml", DEFAULTS)
     write(tmp_path, "local.yml", "timeout: 0\n")
-    with pytest.raises(core.SyncError):
+    with pytest.raises(config.ConfigError):
         config.load_settings(tmp_path)
 
 
 def test_unknown_key_raises(tmp_path: Path) -> None:
     write(tmp_path, "default.yml", DEFAULTS)
     write(tmp_path, "local.yml", "statepath: /tmp/x.json\n")  # typo'd key
-    with pytest.raises(core.SyncError):
+    with pytest.raises(config.ConfigError):
         config.load_settings(tmp_path)
 
 
@@ -100,3 +100,10 @@ def test_repo_config_is_located_and_valid(tmp_path: Path) -> None:
     assert settings.provider == "inco"
     assert settings.timeout == 30
     assert settings.eca_config_path == Path.home() / ".config" / "eca" / "config.json"
+
+
+def test_cli_error_hierarchy() -> None:
+    """Domain errors subclass CLIError so the top-level handler prints them."""
+    assert issubclass(core.SyncError, core.CLIError)
+    assert issubclass(config.ConfigError, core.CLIError)
+    assert not issubclass(config.ConfigError, core.SyncError)

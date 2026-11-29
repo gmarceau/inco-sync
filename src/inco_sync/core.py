@@ -17,8 +17,12 @@ _FILE_REF = re.compile(r"^\$\{file:(?P<path>[^}]+)\}$")
 _ENV_REF = re.compile(r"^\$\{env:(?P<name>[^}]+)\}$")
 
 
-class SyncError(Exception):
-    """A user-facing error: bad config, bad response, or a failed request."""
+class CLIError(Exception):
+    """A user-facing error: printed to stderr by the top-level entry point."""
+
+
+class SyncError(CLIError):
+    """A sync failure: bad ECA config, bad response, or a failed request."""
 
 
 # --- catalog ---

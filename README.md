@@ -33,6 +33,9 @@ The API key is resolved from the provider's `key` in ECA's config (`${file:...}`
 or a plain string) and is never printed. `check` and `catalog` also work without a key (public
 catalog); `ping` needs one.
 
+Errors raise `CLIError` subclasses — `ConfigError` for the settings files, `SyncError` for
+ECA-config/API failures — which the top-level entry point prints to stderr and exits 2 for.
+
 ## Configuration: `config/default.yml` + `config/local.yml`
 
 Project settings live in `config/default.yml` (committed). A gitignored

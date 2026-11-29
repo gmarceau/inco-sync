@@ -5,7 +5,7 @@ gitignored and holds per-machine overrides. The two are combined with a
 `ChainMap` — a key in `local.yml` fully replaces the same key in
 `default.yml` (key-level overlay, no deep merge). The merged result is
 validated by a frozen pydantic model: a missing key, a wrong type, or an
-unknown key (typo) raises `SyncError` at load, not deep in a command. CLI
+unknown key (typo) raises `ConfigError` at load, not deep in a command. CLI
 flags win over both files.
 """
 
@@ -17,7 +17,11 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from .core import SyncError
+from .core import CLIError
+
+
+class ConfigError(CLIError):
+    """An unreadable or invalid config/default.yml or config/local.yml."""
 
 
 class Settings(BaseModel):
@@ -48,7 +52,7 @@ def config_dir() -> Path:
         candidate = parent / "config"
         if (candidate / "default.yml").exists():
             return candidate
-    raise SyncError(
+    raise ConfigError(
         "cannot locate the project's config/ directory (searched upward from "
         f"{here}); run via `uv run --project <inco-sync repo>`"
     )
@@ -60,11 +64,11 @@ def _read_yaml(path: Path) -> dict[str, object]:
     try:
         payload: object = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as error:
-        raise SyncError(f"cannot read config file {path}: {error}") from error
+        raise ConfigError(f"cannot read config file {path}: {error}") from error
     if payload is None:
         return {}
     if not isinstance(payload, dict):
-        raise SyncError(f"config file {path} must be a YAML mapping")
+        raise ConfigError(f"config file {path} must be a YAML mapping")
     return {str(key): value for key, value in payload.items()}
 
 
@@ -73,10 +77,10 @@ def load_settings(directory: Path | None = None) -> Settings:
     directory = directory if directory is not None else config_dir()
     default = _read_yaml(directory / "default.yml")
     if not default:
-        raise SyncError(f"{directory / 'default.yml'} is missing or empty")
+        raise ConfigError(f"{directory / 'default.yml'} is missing or empty")
     local = _read_yaml(directory / "local.yml")
     merged = dict(ChainMap(local, default))
     try:
         return Settings.model_validate(merged)
     except ValidationError as error:
-        raise SyncError(f"invalid settings in {directory}: {error}") from error
+        raise ConfigError(f"invalid settings in {directory}: {error}") from error
