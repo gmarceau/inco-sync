@@ -9,14 +9,25 @@ HTTP 404 `model_not_found`. This tool fetches the live catalog (`GET /v1/models`
 against the `providers.inco.models` map in ECA's `config.json`, and can rewrite the model
 list to match — preserving hand-tuned per-model settings such as `variants`.
 
+## Install
+
+Requires [uv](https://docs.astral.sh/uv/) (Python ≥ 3.12) and [go-task](https://taskfile.dev)
+for development:
+
+```bash
+git clone https://github.com/gmarceau/inco-sync.git
+cd inco-sync
+uv sync
+```
+
 ## Usage
 
 ```bash
-uv run --project ~/code/inco-sync inco-sync check            # diff + what changed since last run
-uv run --project ~/code/inco-sync inco-sync fix --dry-run    # show the reconcile plan
-uv run --project ~/code/inco-sync inco-sync fix              # apply (asks first, writes a .bak backup)
-uv run --project ~/code/inco-sync inco-sync ping             # tiny completion per model, proves the key works
-uv run --project ~/code/inco-sync inco-sync catalog          # print the live catalog with prices
+uv run inco-sync check            # diff + what changed since last run
+uv run inco-sync fix --dry-run    # show the reconcile plan
+uv run inco-sync fix              # apply (asks first, writes a .bak backup)
+uv run inco-sync ping             # tiny completion per model, proves the key works
+uv run inco-sync catalog          # print the live catalog with prices
 ```
 
 - `check` — exits `1` when configured models are dead (gone from the catalog); unconfigured
@@ -77,3 +88,7 @@ timeout: 120
 ```bash
 task check   # pytest + mypy --strict
 ```
+
+## License
+
+[GPL-3.0-or-later](LICENSE) — © Guillaume Marceau.

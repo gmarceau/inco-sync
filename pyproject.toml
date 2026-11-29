@@ -3,6 +3,8 @@ name = "inco-sync"
 version = "0.1.0"
 description = "Keep ECA's inco provider models in sync with Inco's live model catalog"
 readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "plumbum>=1.8",
