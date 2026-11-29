@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Guillaume Marceau
 from __future__ import annotations
 
+import contextlib
+import http.client
 import json
 import os
 import re
@@ -166,9 +168,20 @@ def _http_json(
             body = response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as error:
         status = error.code
-        body = error.read().decode("utf-8", "replace")
+        try:
+            body = error.read().decode("utf-8", "replace")
+        except (TimeoutError, http.client.HTTPException, OSError) as read_error:
+            raise SyncError(
+                f"request to {url} failed: HTTP {error.code} (body unreadable: {read_error})"
+            ) from read_error
     except urllib.error.URLError as error:
         raise SyncError(f"request to {url} failed: {error.reason}") from error
+    except (TimeoutError, http.client.HTTPException, OSError) as error:
+        # Read-phase escapes (TimeoutError, ConnectionResetError, IncompleteRead, ...)
+        # must surface as SyncError, not raw tracebacks whose exit code 1 collides
+        # with EXIT_DRIFT. HTTPError and URLError are OSError subclasses, so they
+        # must be matched first.
+        raise SyncError(f"request to {url} failed: {error}") from error
     try:
         parsed: object = json.loads(body) if body else None
     except json.JSONDecodeError as error:
@@ -324,27 +337,97 @@ def plan_fix(drift: Drift, add_missing: bool = True) -> FixPlan:
     )
 
 
+def apply_plan(config: dict[str, object], provider: str, plan: FixPlan) -> dict[str, object]:
+    """Apply the plan to a copy of the config and return it; nothing is written.
+
+    Surviving entries keep their position and settings (variants, extraPayload, ...);
+    new entries are appended as plain `{"modelName": ...}`. Additions follow diff
+    semantics: one is skipped only when some entry already *sends* that model. If
+    the addition's natural key is taken by an aliased entry (same key, different
+    modelName), the model is written under a fresh key (`<id>-1`, ...) instead of
+    being dropped — otherwise a genuinely missing model would be skipped forever
+    while `fix` keeps reporting success.
+    """
+    new_config: dict[str, object] = dict(config)
+    new_providers: dict[str, object] = dict(_providers(config))
+    new_block: dict[str, object] = dict(_provider_block(config, provider))
+    new_models: dict[str, object] = dict(_models_map(config, provider))
+    new_config["providers"] = new_providers
+    new_providers[provider] = new_block
+    new_block["models"] = new_models
+    for removal in plan.removals:
+        new_models.pop(removal.key, None)
+    model_names = {entry.model_name for entry in load_entries(new_config, provider)}
+    for addition in plan.additions:
+        if addition.id in model_names:
+            continue
+        key = addition.id
+        suffix = 1
+        while key in new_models:
+            key = f"{addition.id}-{suffix}"
+            suffix += 1
+        new_models[key] = {"modelName": addition.id}
+        model_names.add(addition.id)
+    return new_config
+
+
+def _next_backup_path(config_path: Path) -> Path:
+    """Pick a backup path that does not exist yet.
+
+    The stamp has only second granularity and `shutil.copy2` silently overwrites,
+    so two fix runs within one second would destroy the only pre-fix backup; a
+    collision gets a counter suffix instead.
+    """
+    stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+    candidate = config_path.with_name(f"{config_path.name}.bak-{stamp}")
+    counter = 0
+    while candidate.exists():
+        counter += 1
+        candidate = config_path.with_name(f"{config_path.name}.bak-{stamp}-{counter}")
+    return candidate
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Write `text` to `path` atomically: tmp file first, then `os.replace`.
+
+    A crash mid-write can never tear the destination — readers see the old file
+    or the complete new one. Write failures raise SyncError, and the tmp file is
+    removed even then, so no `*.tmp-*` orphan is left behind.
+    """
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as error:
+        raise SyncError(f"cannot write {path}: {error}") from error
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
+def write_config_atomic(path: Path, config: dict[str, object]) -> Path:
+    """Back up `path`, then atomically write the new config; returns the backup path.
+
+    Both the backup copy and the write turn read-only or full filesystems into
+    SyncError instead of tracebacks; on failure the original file is left intact.
+    """
+    backup = _next_backup_path(path)
+    try:
+        shutil.copy2(path, backup)
+    except OSError as error:
+        raise SyncError(f"cannot back up {path} to {backup}: {error}") from error
+    _write_atomic(path, json.dumps(config, indent=2) + "\n")
+    return backup
+
+
 def apply_fix(config_path: Path, provider: str, plan: FixPlan) -> Path:
     """Rewrite the config per the plan; returns the backup path.
 
     Surviving entries keep their position and settings (variants, extraPayload, ...);
     new entries are appended as plain `{"modelName": ...}`.
     """
-    config = load_config(config_path)
-    models = _models_map(config, provider)
-    for removal in plan.removals:
-        models.pop(removal.key, None)
-    for addition in plan.additions:
-        if addition.id not in models:
-            models[addition.id] = {"modelName": addition.id}
-
-    timestamp = datetime.now().strftime("%Y%m%dT%H%M%S")
-    backup = config_path.with_name(f"{config_path.name}.bak-{timestamp}")
-    shutil.copy2(config_path, backup)
-    tmp = config_path.with_name(f"{config_path.name}.tmp-{os.getpid()}")
-    tmp.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, config_path)
-    return backup
+    return write_config_atomic(config_path, apply_plan(load_config(config_path), provider, plan))
 
 
 # --- ping ---
@@ -437,11 +520,9 @@ def load_state(state_path: Path) -> CatalogState | None:
 
 
 def save_state(state_path: Path, catalog: list[CatalogModel]) -> None:
-    state_path.parent.mkdir(parents=True, exist_ok=True)
+    """Persist the snapshot atomically: a crash mid-write cannot tear the state file."""
     state = CatalogState(fetched_at=datetime.now(UTC), models=tuple(catalog))
-    state_path.write_text(
-        json.dumps(state.model_dump(mode="json"), indent=2) + "\n", encoding="utf-8"
-    )
+    _write_atomic(state_path, json.dumps(state.model_dump(mode="json"), indent=2) + "\n")
 
 
 def catalog_changes(

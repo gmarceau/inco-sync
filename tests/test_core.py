@@ -2,8 +2,15 @@
 # SPDX-FileCopyrightText: 2026 Guillaume Marceau
 from __future__ import annotations
 
+import email.message
+import http.client
 import json
+import os
+import urllib.error
+import urllib.request
+from datetime import datetime
 from pathlib import Path
+from typing import IO, cast
 
 import pytest
 
@@ -278,6 +285,143 @@ def test_plan_fix_without_additions() -> None:
     assert plan.additions == ()
 
 
+def test_apply_plan_returns_new_config_without_mutating_input() -> None:
+    """apply_plan is pure: the input config dict is left untouched."""
+    config: dict[str, object] = {
+        "providers": {
+            "inco": {
+                "models": {
+                    "old": {"modelName": "glm-5.3:fast"},
+                    "glm-5.3": {
+                        "modelName": "glm-5.3",
+                        "variants": {"low": {"reasoning_effort": "low"}},
+                    },
+                }
+            }
+        },
+        "defaultModel": "inco/glm-5.3",
+    }
+    catalog = core.parse_catalog(CATALOG_PAYLOAD)
+    plan = core.plan_fix(core.diff(core.load_entries(config, "inco"), catalog))
+    before = json.dumps(config, sort_keys=True)
+
+    new = core.apply_plan(config, "inco", plan)
+
+    assert json.dumps(config, sort_keys=True) == before
+    assert new is not config
+    assert [entry.key for entry in core.load_entries(new, "inco")] == [
+        "glm-5.3",
+        "kimi-k3.1-pro:fast",
+    ]
+    assert new["defaultModel"] == "inco/glm-5.3"
+    # the input still drifts; the new config does not
+    assert not core.plan_fix(core.diff(core.load_entries(config, "inco"), catalog)).empty
+    assert core.plan_fix(core.diff(core.load_entries(new, "inco"), catalog)).empty
+
+
+def test_apply_fix_adds_missing_model_under_colliding_aliased_key(tmp_path: Path) -> None:
+    """Regression (cq3/fd6): an entry whose KEY equals a catalog id but whose
+    modelName differs must not make fix skip the addition forever."""
+    models: dict[str, object] = {"kimi-k3.1-pro:fast": {"modelName": "glm-5.3"}}
+    path = write_config(tmp_path, models)
+    catalog = core.parse_catalog(CATALOG_PAYLOAD)
+
+    drift = core.diff(core.load_entries(core.load_config(path), "inco"), catalog)
+    plan = core.plan_fix(drift)
+    assert plan.removals == ()
+    assert [model.id for model in plan.additions] == ["kimi-k3.1-pro:fast"]
+
+    backup = core.apply_fix(path, "inco", plan)
+
+    entries = core.load_entries(core.load_config(path), "inco")
+    after = {entry.key: entry for entry in entries}
+    # the aliased live entry survives untouched
+    assert after["kimi-k3.1-pro:fast"].model_name == "glm-5.3"
+    # the genuinely missing model is really written, under a fresh key
+    fresh = after["kimi-k3.1-pro:fast-1"]
+    assert fresh.model_name == "kimi-k3.1-pro:fast"
+    assert fresh.settings == {"modelName": "kimi-k3.1-pro:fast"}
+    # no infinite skip: a single fix resolves the drift
+    assert core.plan_fix(core.diff(entries, catalog)).empty
+    assert backup.exists()
+
+
+def test_apply_fix_same_second_backups_stay_distinct(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two fix runs in one second must not clobber the earlier backup (cq2/ts8)."""
+
+    class FrozenDatetime:
+        """Stand-in for core.datetime: every now() lands in the same second."""
+
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            return datetime(2026, 1, 1, 12, 0, 0)
+
+    monkeypatch.setattr(core, "datetime", FrozenDatetime)
+
+    catalog = core.parse_catalog(CATALOG_PAYLOAD)
+    path = write_config(tmp_path, {"old": {"modelName": "glm-5.3:fast"}})
+    original = path.read_text(encoding="utf-8")
+
+    def fix() -> Path:
+        drift = core.diff(core.load_entries(core.load_config(path), "inco"), catalog)
+        return core.apply_fix(path, "inco", core.plan_fix(drift))
+
+    backup1 = fix()
+    assert backup1.name == "config.json.bak-20260101T120000"
+    assert backup1.read_text(encoding="utf-8") == original
+
+    write_config(tmp_path, {"old": {"modelName": "glm-5.3:fast"}})  # re-create the drift
+    backup2 = fix()
+
+    assert backup2.name == "config.json.bak-20260101T120000-1"
+    assert backup1 != backup2
+    assert backup1.exists() and backup2.exists()
+    assert backup1.read_text(encoding="utf-8") == original
+    assert backup2.read_text(encoding="utf-8") == original
+
+
+def test_apply_fix_wraps_write_errors_and_leaves_no_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing atomic write raises SyncError, leaves the config untouched and
+    no orphan tmp file behind (cq4)."""
+
+    def failing_replace(src: object, dst: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    path = write_config(tmp_path, {"old": {"modelName": "glm-5.3:fast"}})
+    original = path.read_text(encoding="utf-8")
+    catalog = core.parse_catalog(CATALOG_PAYLOAD)
+    plan = core.plan_fix(core.diff(core.load_entries(core.load_config(path), "inco"), catalog))
+
+    with pytest.raises(core.SyncError):
+        core.apply_fix(path, "inco", plan)
+
+    assert path.read_text(encoding="utf-8") == original
+    assert list(tmp_path.glob("*.tmp-*")) == []
+
+
+def test_apply_fix_read_only_dir_raises_sync_error(tmp_path: Path) -> None:
+    """A read-only config directory surfaces as SyncError, not a traceback (cq4)."""
+    path = write_config(tmp_path, {"old": {"modelName": "glm-5.3:fast"}})
+    original = path.read_text(encoding="utf-8")
+    catalog = core.parse_catalog(CATALOG_PAYLOAD)
+    plan = core.plan_fix(core.diff(core.load_entries(core.load_config(path), "inco"), catalog))
+
+    tmp_path.chmod(0o555)
+    try:
+        with pytest.raises(core.SyncError):
+            core.apply_fix(path, "inco", plan)
+    finally:
+        tmp_path.chmod(0o755)
+
+    assert path.read_text(encoding="utf-8") == original
+    assert list(tmp_path.glob("*.tmp-*")) == []
+
+
 def test_resolve_api_key_file_ref(tmp_path: Path) -> None:
     key_file = tmp_path / "inco.key"
     key_file.write_text("sk-inco-test\n", encoding="utf-8")
@@ -299,6 +443,65 @@ def test_urls() -> None:
     assert core.catalog_url("https://api.inco.ai/v1/") == "https://api.inco.ai/v1/models"
     assert core.chat_url("https://api.inco.ai") == "https://api.inco.ai/v1/chat/completions"
     assert core.chat_url("https://api.inco.ai/v1") == "https://api.inco.ai/v1/chat/completions"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError("read timed out"),
+        ConnectionResetError("connection reset by peer"),
+        http.client.IncompleteRead(b"truncated body"),
+    ],
+)
+def test_fetch_catalog_wraps_read_phase_errors(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """Read-phase escapes (cq1) must surface as SyncError, not raw tracebacks
+    whose exit code 1 collides with EXIT_DRIFT."""
+
+    class BrokenResponse:
+        status = 200
+
+        def read(self) -> bytes:
+            raise error
+
+        def __enter__(self) -> BrokenResponse:
+            return self
+
+        def __exit__(self, *exc_info: object) -> None:
+            return None
+
+    def fake_urlopen(request: object, timeout: object = None) -> BrokenResponse:
+        return BrokenResponse()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(core.SyncError, match="request to"):
+        core.fetch_catalog("https://api.inco.ai", None, 1.0)
+
+
+def test_fetch_catalog_http_error_body_unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An HTTPError whose body cannot be read still yields SyncError, not a
+    traceback raised out of the error handler itself (cq1)."""
+
+    class BrokenBody:
+        def read(self) -> bytes:
+            raise ConnectionResetError("reset while reading error body")
+
+        def close(self) -> None:
+            return None
+
+    def fake_urlopen(request: object, timeout: object = None) -> object:
+        raise urllib.error.HTTPError(
+            "https://api.inco.ai/v1/models",
+            502,
+            "Bad Gateway",
+            email.message.Message(),
+            cast(IO[bytes], BrokenBody()),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(core.SyncError, match="HTTP 502"):
+        core.fetch_catalog("https://api.inco.ai", None, 1.0)
 
 
 def test_catalog_changes() -> None:
@@ -357,6 +560,45 @@ def test_state_roundtrip(tmp_path: Path) -> None:
     corrupt = tmp_path / "corrupt.json"
     corrupt.write_text("not json", encoding="utf-8")
     assert core.load_state(corrupt) is None
+
+
+def test_save_state_write_failure_keeps_previous_state_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed save leaves the previous state complete, never a torn file (cq6)."""
+    state = tmp_path / "catalog.json"
+    catalog = core.parse_catalog(CATALOG_PAYLOAD)
+    core.save_state(state, catalog)
+    before = state.read_text(encoding="utf-8")
+
+    def failing_replace(src: object, dst: object) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "replace", failing_replace)
+        with pytest.raises(core.SyncError):
+            core.save_state(state, catalog)
+
+    assert state.read_text(encoding="utf-8") == before
+    assert list(tmp_path.glob("*.tmp-*")) == []
+    # recovery: the next save works once the filesystem recovers
+    core.save_state(state, catalog)
+    loaded = core.load_state(state)
+    assert loaded is not None
+    assert loaded.models == tuple(catalog)
+
+
+def test_save_state_unwritable_parent_raises_sync_error(tmp_path: Path) -> None:
+    """mkdir/write failures in save_state surface as SyncError, not tracebacks (cq4)."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("in the way", encoding="utf-8")
+    state = blocker / "catalog.json"
+    catalog = core.parse_catalog(CATALOG_PAYLOAD)
+
+    with pytest.raises(core.SyncError):
+        core.save_state(state, catalog)
+
+    assert list(tmp_path.rglob("*.tmp-*")) == []
 
 
 def test_load_state_accepts_legacy_string_timestamp(tmp_path: Path) -> None:
