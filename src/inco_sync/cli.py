@@ -71,30 +71,28 @@ class CommonApp(cli.Application):
         config_path = (
             Path(self.config).expanduser()
             if self.config is not None
-            else config.path_value(settings, "eca_config_path")
+            else settings.eca_config_path
         )
-        provider_name = (
-            self.provider if self.provider is not None else config.str_value(settings, "provider")
-        )
+        provider_name = self.provider if self.provider is not None else settings.provider
         eca_config = core.load_config(config_path)
         entries = core.load_entries(eca_config, provider_name)
         api_key = self.api_key or core.resolve_api_key(eca_config, provider_name)
         base_url = (
             self.base_url
             or core.provider_url(eca_config, provider_name)
-            or config.str_value(settings, "base_url")
+            or settings.base_url
         )
         return config_path, provider_name, eca_config, entries, api_key, base_url
 
     def _state_path(self) -> Path:
         if self.state is not None:
             return Path(self.state).expanduser()
-        return config.path_value(config.load_settings(), "state_path")
+        return config.load_settings().state_path
 
     def _timeout(self) -> int:
         if self.timeout is not None:
             return self.timeout
-        return config.int_value(config.load_settings(), "timeout")
+        return config.load_settings().timeout
 
 
 def _fmt_price(price: float | None) -> str:
@@ -288,14 +286,12 @@ class CatalogApp(CommonApp):
 
     def main(self) -> int:
         settings = config.load_settings()
-        provider_name = (
-            self.provider if self.provider is not None else config.str_value(settings, "provider")
-        )
+        provider_name = self.provider if self.provider is not None else settings.provider
         eca_config: object = None
         config_path = (
             Path(self.config).expanduser()
             if self.config is not None
-            else config.path_value(settings, "eca_config_path")
+            else settings.eca_config_path
         )
         if config_path.exists():
             try:
@@ -312,7 +308,7 @@ class CatalogApp(CommonApp):
         if base_url is None and isinstance(eca_config, dict):
             base_url = core.provider_url(eca_config, provider_name)
         if base_url is None:
-            base_url = config.str_value(settings, "base_url")
+            base_url = settings.base_url
         try:
             catalog = core.fetch_catalog(base_url, api_key, self._timeout())
         except core.SyncError as error:

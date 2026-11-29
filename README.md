@@ -44,8 +44,9 @@ replaces the same key in `default.yml` (no deep merge). CLI flags win over both:
 ```
 
 Keys: `eca_config_path`, `provider`, `base_url`, `state_path`, `timeout`
-(`~` in paths is expanded). Values are validated on read — a missing key or a
-wrong type raises a clear error instead of failing downstream.
+(`~` in paths is expanded). The merged settings are validated by a frozen
+pydantic model (`extra="forbid"`): a missing key, a wrong type, or a typo'd
+key raises a clear error at load, not deep inside a command.
 
 Typical `config/local.yml` (e.g. routing the tool through the Inco logging
 proxy while debugging, keeping it out of git):

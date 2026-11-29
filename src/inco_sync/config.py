@@ -3,7 +3,10 @@
 `default.yml` is committed and holds the project's defaults. `local.yml` is
 gitignored and holds per-machine overrides. The two are combined with a
 `ChainMap` — a key in `local.yml` fully replaces the same key in
-`default.yml` (key-level overlay, no deep merge). CLI flags win over both.
+`default.yml` (key-level overlay, no deep merge). The merged result is
+validated by a frozen pydantic model: a missing key, a wrong type, or an
+unknown key (typo) raises `SyncError` at load, not deep in a command. CLI
+flags win over both files.
 """
 
 from __future__ import annotations
@@ -12,8 +15,26 @@ from collections import ChainMap
 from pathlib import Path
 
 import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .core import SyncError
+
+
+class Settings(BaseModel):
+    """The effective settings, validated after the local.yml overlay."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    eca_config_path: Path
+    provider: str = Field(min_length=1)
+    base_url: str = Field(min_length=1)
+    state_path: Path
+    timeout: int = Field(gt=0)
+
+    @field_validator("eca_config_path", "state_path", mode="after")
+    @classmethod
+    def _expand_home(cls, value: Path) -> Path:
+        return value.expanduser()
 
 
 def config_dir() -> Path:
@@ -47,35 +68,15 @@ def _read_yaml(path: Path) -> dict[str, object]:
     return {str(key): value for key, value in payload.items()}
 
 
-def load_settings(directory: Path | None = None) -> ChainMap[str, object]:
-    """default.yml overlaid by local.yml (if present): local keys win."""
+def load_settings(directory: Path | None = None) -> Settings:
+    """default.yml overlaid by local.yml (if present), validated as Settings."""
     directory = directory if directory is not None else config_dir()
     default = _read_yaml(directory / "default.yml")
     if not default:
         raise SyncError(f"{directory / 'default.yml'} is missing or empty")
     local = _read_yaml(directory / "local.yml")
-    return ChainMap(local, default)
-
-
-def str_value(settings: ChainMap[str, object], key: str) -> str:
-    value = settings.get(key)
-    if not isinstance(value, str) or not value.strip():
-        raise SyncError(
-            f"config key {key!r} must be a non-empty string "
-            "(set it in config/default.yml or config/local.yml)"
-        )
-    return value
-
-
-def int_value(settings: ChainMap[str, object], key: str) -> int:
-    value = settings.get(key)
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise SyncError(
-            f"config key {key!r} must be an integer "
-            "(set it in config/default.yml or config/local.yml)"
-        )
-    return value
-
-
-def path_value(settings: ChainMap[str, object], key: str) -> Path:
-    return Path(str_value(settings, key)).expanduser()
+    merged = dict(ChainMap(local, default))
+    try:
+        return Settings.model_validate(merged)
+    except ValidationError as error:
+        raise SyncError(f"invalid settings in {directory}: {error}") from error
