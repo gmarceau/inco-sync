@@ -13,11 +13,6 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-DEFAULT_CONFIG_PATH = Path.home() / ".config" / "eca" / "config.json"
-DEFAULT_PROVIDER = "inco"
-DEFAULT_BASE_URL = "https://api.inco.ai"
-DEFAULT_STATE_PATH = Path.home() / ".cache" / "inco-sync" / "catalog.json"
-
 _FILE_REF = re.compile(r"^\$\{file:(?P<path>[^}]+)\}$")
 _ENV_REF = re.compile(r"^\$\{env:(?P<name>[^}]+)\}$")
 

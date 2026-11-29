@@ -8,7 +8,7 @@ from pathlib import Path
 
 from plumbum import cli
 
-from . import core
+from . import config, core
 
 EXIT_OK = 0
 EXIT_DRIFT = 1
@@ -26,10 +26,16 @@ class IncoSyncApp(cli.Application):
 
 class CommonApp(cli.Application):
     config = cli.SwitchAttr(
-        "--config", str, default=str(core.DEFAULT_CONFIG_PATH), help="Path to ECA's config.json"
+        "--config",
+        str,
+        default=None,
+        help="Path to ECA's config.json (default: eca_config_path from config/default.yml)",
     )
     provider = cli.SwitchAttr(
-        "--provider", str, default=core.DEFAULT_PROVIDER, help="Provider name in ECA's config"
+        "--provider",
+        str,
+        default=None,
+        help="Provider name in ECA's config (default: provider from config/default.yml)",
     )
     base_url = cli.SwitchAttr(
         "--base-url",
@@ -40,22 +46,55 @@ class CommonApp(cli.Application):
     api_key = cli.SwitchAttr(
         "--api-key", str, default=None, help="API key override (default: resolved from ECA config)"
     )
-    timeout = cli.SwitchAttr("--timeout", int, default=30, help="HTTP timeout in seconds")
+    timeout = cli.SwitchAttr(
+        "--timeout",
+        int,
+        default=None,
+        help="HTTP timeout in seconds (default: timeout from config/default.yml)",
+    )
     state = cli.SwitchAttr(
-        "--state", str, default=str(core.DEFAULT_STATE_PATH), help="State file path"
+        "--state",
+        str,
+        default=None,
+        help="State file path (default: state_path from config/default.yml)",
     )
 
-    def _resolve(self) -> tuple[Path, dict[str, object], list[core.ConfigEntry], str | None, str]:
-        """Load the config, its entries, the API key, and the effective base URL."""
-        config_path = Path(self.config).expanduser()
-        config = core.load_config(config_path)
-        entries = core.load_entries(config, self.provider)
-        api_key = self.api_key or core.resolve_api_key(config, self.provider)
-        base_url = self.base_url or core.provider_url(config, self.provider) or core.DEFAULT_BASE_URL
-        return config_path, config, entries, api_key, base_url
+    def _resolve(
+        self,
+    ) -> tuple[Path, str, dict[str, object], list[core.ConfigEntry], str | None, str]:
+        """Load the settings, the ECA config, its entries, the key, and the base URL.
+
+        Precedence: CLI flag > config/local.yml > config/default.yml; the base
+        URL additionally prefers the provider's `url` from ECA's config.
+        """
+        settings = config.load_settings()
+        config_path = (
+            Path(self.config).expanduser()
+            if self.config is not None
+            else config.path_value(settings, "eca_config_path")
+        )
+        provider_name = (
+            self.provider if self.provider is not None else config.str_value(settings, "provider")
+        )
+        eca_config = core.load_config(config_path)
+        entries = core.load_entries(eca_config, provider_name)
+        api_key = self.api_key or core.resolve_api_key(eca_config, provider_name)
+        base_url = (
+            self.base_url
+            or core.provider_url(eca_config, provider_name)
+            or config.str_value(settings, "base_url")
+        )
+        return config_path, provider_name, eca_config, entries, api_key, base_url
 
     def _state_path(self) -> Path:
-        return Path(self.state).expanduser()
+        if self.state is not None:
+            return Path(self.state).expanduser()
+        return config.path_value(config.load_settings(), "state_path")
+
+    def _timeout(self) -> int:
+        if self.timeout is not None:
+            return self.timeout
+        return config.int_value(config.load_settings(), "timeout")
 
 
 def _fmt_price(price: float | None) -> str:
@@ -70,8 +109,8 @@ class CheckApp(CommonApp):
 
     def main(self) -> int:
         try:
-            _, _, entries, api_key, base_url = self._resolve()
-            catalog = core.fetch_catalog(base_url, api_key, self.timeout)
+            _, _, _, entries, api_key, base_url = self._resolve()
+            catalog = core.fetch_catalog(base_url, api_key, self._timeout())
             drift = core.diff(entries, catalog)
             state_path = self._state_path()
             state = core.load_state(state_path)
@@ -161,8 +200,8 @@ class FixApp(CommonApp):
 
     def main(self) -> int:
         try:
-            config_path, _, entries, api_key, base_url = self._resolve()
-            catalog = core.fetch_catalog(base_url, api_key, self.timeout)
+            config_path, provider_name, _, entries, api_key, base_url = self._resolve()
+            catalog = core.fetch_catalog(base_url, api_key, self._timeout())
             drift = core.diff(entries, catalog)
             plan = core.plan_fix(drift, add_missing=not self.no_add)
             core.save_state(self._state_path(), catalog)
@@ -174,7 +213,7 @@ class FixApp(CommonApp):
             print("nothing to do: config matches the catalog")
             return EXIT_OK
 
-        print(f"plan for {config_path} (provider {self.provider!r}):")
+        print(f"plan for {config_path} (provider {provider_name!r}):")
         for entry in plan.removals:
             print(f"  - remove {entry.key} (sends {entry.model_name!r}, no longer in catalog)")
         for model in plan.additions:
@@ -192,7 +231,7 @@ class FixApp(CommonApp):
                 print("aborted: config left unchanged")
                 return EXIT_DRIFT
 
-        backup = core.apply_fix(config_path, self.provider, plan)
+        backup = core.apply_fix(config_path, provider_name, plan)
         print(f"\nrewrote {config_path} (backup: {backup})")
         print("ECA hot-reloads model entries: new chats can use them immediately.")
         return EXIT_OK
@@ -208,7 +247,7 @@ class PingApp(CommonApp):
 
     def main(self) -> int:
         try:
-            _, _, entries, api_key, base_url = self._resolve()
+            _, _, _, entries, api_key, base_url = self._resolve()
         except core.SyncError as error:
             print(f"error: {error}", file=sys.stderr)
             return EXIT_ERROR
@@ -231,7 +270,7 @@ class PingApp(CommonApp):
 
         failures = 0
         for entry in selected:
-            result = core.ping(base_url, api_key, entry.model_name, self.timeout)
+            result = core.ping(base_url, api_key, entry.model_name, self._timeout())
             mark = "OK  " if result.ok else "FAIL"
             detail = f"  {result.detail}" if result.detail else ""
             status = result.status if result.status is not None else "---"
@@ -248,26 +287,34 @@ class CatalogApp(CommonApp):
     json_output = cli.Flag("--json", help="Machine-readable JSON output")
 
     def main(self) -> int:
-        config: object = None
-        config_path = Path(self.config).expanduser()
+        settings = config.load_settings()
+        provider_name = (
+            self.provider if self.provider is not None else config.str_value(settings, "provider")
+        )
+        eca_config: object = None
+        config_path = (
+            Path(self.config).expanduser()
+            if self.config is not None
+            else config.path_value(settings, "eca_config_path")
+        )
         if config_path.exists():
             try:
-                config = core.load_config(config_path)
+                eca_config = core.load_config(config_path)
             except core.SyncError:
-                config = None
+                eca_config = None
         api_key = self.api_key
-        if api_key is None and isinstance(config, dict):
+        if api_key is None and isinstance(eca_config, dict):
             try:
-                api_key = core.resolve_api_key(config, self.provider)
+                api_key = core.resolve_api_key(eca_config, provider_name)
             except core.SyncError:
                 api_key = None
         base_url = self.base_url
-        if base_url is None and isinstance(config, dict):
-            base_url = core.provider_url(config, self.provider)
+        if base_url is None and isinstance(eca_config, dict):
+            base_url = core.provider_url(eca_config, provider_name)
         if base_url is None:
-            base_url = core.DEFAULT_BASE_URL
+            base_url = config.str_value(settings, "base_url")
         try:
-            catalog = core.fetch_catalog(base_url, api_key, self.timeout)
+            catalog = core.fetch_catalog(base_url, api_key, self._timeout())
         except core.SyncError as error:
             print(f"error: {error}", file=sys.stderr)
             return EXIT_ERROR
