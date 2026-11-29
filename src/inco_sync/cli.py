@@ -74,9 +74,10 @@ class CheckApp(CommonApp):
             catalog = core.fetch_catalog(base_url, api_key, self.timeout)
             drift = core.diff(entries, catalog)
             state_path = self._state_path()
-            previous = core.load_state(state_path)
+            state = core.load_state(state_path)
+            previous = state.models if state is not None else None
             changes = core.catalog_changes(previous, catalog)
-            fetched_at = core.state_fetched_at(state_path)
+            fetched_at = state.fetched_at if state is not None else None
             core.save_state(state_path, catalog)
         except core.SyncError as error:
             print(f"error: {error}", file=sys.stderr)
@@ -272,7 +273,7 @@ class CatalogApp(CommonApp):
             return EXIT_ERROR
 
         if self.json_output:
-            payload: object = [model.to_dict() for model in catalog]
+            payload: object = [model.model_dump(mode="json") for model in catalog]
             print(json.dumps(payload, indent=2))
             return EXIT_OK
         for model in catalog:

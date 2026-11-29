@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from inco_sync import core
 
 CATALOG_PAYLOAD: object = {
@@ -59,12 +61,20 @@ def test_parse_catalog() -> None:
 
 def test_parse_catalog_rejects_bad_payloads() -> None:
     for bad in ("[]", '{"nope": 1}', '{"data": []}'):
-        try:
+        with pytest.raises(core.SyncError):
             core.parse_catalog(json.loads(bad))
-        except core.SyncError:
-            pass
-        else:
-            raise AssertionError(f"expected SyncError for {bad}")
+
+
+def test_parse_catalog_rejects_invalid_entries() -> None:
+    missing_id: object = {"data": [{"pricing": {"input": 1.0}}]}
+    with pytest.raises(core.SyncError):
+        core.parse_catalog(missing_id)
+    bad_price: object = {"data": [{"id": "x", "pricing": {"input": {"deep": "dict"}}}]}
+    with pytest.raises(core.SyncError):
+        core.parse_catalog(bad_price)
+    bad_efforts: object = {"data": [{"id": "x", "reasoning": {"efforts": {"supported": 3}}}]}
+    with pytest.raises(core.SyncError):
+        core.parse_catalog(bad_efforts)
 
 
 def test_load_entries_alias_and_settings() -> None:
@@ -176,12 +186,14 @@ def test_urls() -> None:
 
 def test_catalog_changes() -> None:
     old = [
-        core.CatalogModel("a", "A", "standard", None, 1.0, None, 2.0, ()),
-        core.CatalogModel("gone", "G", "standard", None, 1.0, None, 2.0, ()),
+        core.CatalogModel(id="a", name="A", pricing=core.Pricing(input=1.0, output=2.0)),
+        core.CatalogModel(id="gone", name="G", pricing=core.Pricing(input=1.0, output=2.0)),
     ]
     new = [
-        core.CatalogModel("a", "A", "standard", None, 1.5, None, 2.0, ()),
-        core.CatalogModel("b", "B", "fast", None, 0.1, None, 0.2, ()),
+        core.CatalogModel(id="a", name="A", pricing=core.Pricing(input=1.5, output=2.0)),
+        core.CatalogModel(
+            id="b", name="B", mode="fast", pricing=core.Pricing(input=0.1, output=0.2)
+        ),
     ]
     change = core.catalog_changes(old, new)
     assert change is not None
@@ -198,6 +210,10 @@ def test_state_roundtrip(tmp_path: Path) -> None:
     catalog = core.parse_catalog(CATALOG_PAYLOAD)
     core.save_state(state, catalog)
     loaded = core.load_state(state)
-    assert loaded == catalog
-    assert core.state_fetched_at(state) is not None
+    assert loaded is not None
+    assert loaded.models == catalog
+    assert loaded.fetched_at
     assert core.load_state(tmp_path / "missing.json") is None
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("not json", encoding="utf-8")
+    assert core.load_state(corrupt) is None

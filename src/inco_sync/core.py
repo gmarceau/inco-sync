@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "eca" / "config.json"
 DEFAULT_PROVIDER = "inco"
 DEFAULT_BASE_URL = "https://api.inco.ai"
@@ -27,75 +29,70 @@ class SyncError(Exception):
 # --- catalog ---
 
 
-@dataclass(frozen=True)
-class CatalogModel:
+class Pricing(BaseModel):
+    """The `pricing` block of a /v1/models entry; prices are USD per 1M tokens."""
+
+    model_config = ConfigDict(frozen=True)
+
+    input: float | None = None
+    cached_input: float | None = None
+    output: float | None = None
+
+
+class Efforts(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    supported: tuple[str, ...] = ()
+
+
+class Reasoning(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    efforts: Efforts | None = None
+
+
+class CatalogModel(BaseModel):
+    """One entry of Inco's /v1/models catalog, validated by pydantic.
+
+    Inco reshaping this payload is the failure mode this tool exists for, so
+    parsing is strict: a shape change raises instead of silently producing
+    `None` prices. Flattened accessors (`input_price`, `efforts`, ...) keep the
+    rest of the code free of nested lookups.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
     id: str
-    display_name: str
-    mode: str
-    context_length: int | None
-    input_price: float | None
-    cached_input_price: float | None
-    output_price: float | None
-    efforts: tuple[str, ...]
+    name: str = ""
+    mode: str = "standard"
+    context_length: int | None = None
+    pricing: Pricing = Field(default_factory=Pricing)
+    reasoning: Reasoning = Field(default_factory=Reasoning)
+
+    @property
+    def display_name(self) -> str:
+        return self.name or self.id
+
+    @property
+    def input_price(self) -> float | None:
+        return self.pricing.input
+
+    @property
+    def cached_input_price(self) -> float | None:
+        return self.pricing.cached_input
+
+    @property
+    def output_price(self) -> float | None:
+        return self.pricing.output
+
+    @property
+    def efforts(self) -> tuple[str, ...]:
+        return self.reasoning.efforts.supported if self.reasoning.efforts is not None else ()
 
     def price_label(self) -> str:
         if self.input_price is None or self.output_price is None:
             return "?"
         return f"${self.input_price:.2f}/${self.output_price:.2f}/1M"
-
-    def to_dict(self) -> dict[str, object]:
-        """Serialize in the /v1/models entry shape, so parse round-trips."""
-        return {
-            "id": self.id,
-            "name": self.display_name,
-            "mode": self.mode,
-            "context_length": self.context_length,
-            "pricing": {
-                "input": self.input_price,
-                "cached_input": self.cached_input_price,
-                "output": self.output_price,
-            },
-            "reasoning": {"efforts": {"supported": list(self.efforts)}},
-        }
-
-
-def _parse_model(entry: dict[str, object]) -> CatalogModel:
-    def text(key: str, default: str = "") -> str:
-        value = entry.get(key)
-        return value if isinstance(value, str) else default
-
-    def opt_int(key: str) -> int | None:
-        value = entry.get(key)
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-        return None
-
-    def opt_float(mapping: object, key: str) -> float | None:
-        if isinstance(mapping, dict):
-            value = mapping.get(key)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                return float(value)
-        return None
-
-    efforts: tuple[str, ...] = ()
-    reasoning = entry.get("reasoning")
-    if isinstance(reasoning, dict):
-        efforts_map = reasoning.get("efforts")
-        if isinstance(efforts_map, dict):
-            supported = efforts_map.get("supported")
-            if isinstance(supported, list):
-                efforts = tuple(e for e in supported if isinstance(e, str))
-
-    return CatalogModel(
-        id=text("id"),
-        display_name=text("name") or text("id"),
-        mode=text("mode", "standard"),
-        context_length=opt_int("context_length"),
-        input_price=opt_float(entry.get("pricing"), "input"),
-        cached_input_price=opt_float(entry.get("pricing"), "cached_input"),
-        output_price=opt_float(entry.get("pricing"), "output"),
-        efforts=efforts,
-    )
 
 
 def parse_catalog(payload: object) -> list[CatalogModel]:
@@ -104,7 +101,10 @@ def parse_catalog(payload: object) -> list[CatalogModel]:
     data = payload.get("data")
     if not isinstance(data, list):
         raise SyncError("catalog response has no 'data' list")
-    models = [_parse_model(entry) for entry in data if isinstance(entry, dict)]
+    try:
+        models = [CatalogModel.model_validate(entry) for entry in data]
+    except ValidationError as error:
+        raise SyncError(f"catalog entry failed validation: {error}") from error
     if not models:
         raise SyncError("catalog response lists no models")
     return models
@@ -352,6 +352,15 @@ def ping(base_url: str, api_key: str | None, model: str, timeout: float = 60.0) 
 # --- state: what changed since the last run ---
 
 
+class CatalogState(BaseModel):
+    """Snapshot of the last-seen catalog, persisted between runs."""
+
+    model_config = ConfigDict(frozen=True)
+
+    fetched_at: str
+    models: list[CatalogModel]
+
+
 @dataclass(frozen=True)
 class PriceChange:
     id: str
@@ -366,42 +375,24 @@ class CatalogChange:
     price_changes: tuple[PriceChange, ...]
 
 
-def load_state(state_path: Path) -> list[CatalogModel] | None:
+def load_state(state_path: Path) -> CatalogState | None:
     if not state_path.exists():
         return None
     try:
         payload: object = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        return CatalogState.model_validate(payload)
+    except (OSError, json.JSONDecodeError, ValidationError):
         return None
-    if not isinstance(payload, dict):
-        return None
-    models = payload.get("models")
-    if not isinstance(models, list):
-        return None
-    return [_parse_model(entry) for entry in models if isinstance(entry, dict)]
-
-
-def state_fetched_at(state_path: Path) -> str | None:
-    if not state_path.exists():
-        return None
-    try:
-        payload: object = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if isinstance(payload, dict):
-        fetched_at = payload.get("fetched_at")
-        if isinstance(fetched_at, str):
-            return fetched_at
-    return None
 
 
 def save_state(state_path: Path, catalog: list[CatalogModel]) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    payload: object = {
-        "fetched_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-        "models": [model.to_dict() for model in catalog],
-    }
-    state_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    state = CatalogState(
+        fetched_at=datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), models=catalog
+    )
+    state_path.write_text(
+        json.dumps(state.model_dump(mode="json"), indent=2) + "\n", encoding="utf-8"
+    )
 
 
 def catalog_changes(

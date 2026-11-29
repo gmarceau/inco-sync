@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "plumbum>=1.8",
+    "pydantic>=2",
 ]
 
 [project.scripts]
@@ -27,3 +28,9 @@ addopts = "-p no:cacheprovider"
 [tool.mypy]
 strict = true
 mypy_path = "src"
+plugins = ["pydantic.mypy"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
