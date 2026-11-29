@@ -183,6 +183,34 @@ def test_parse_catalog_accepts_integer_json_prices() -> None:
     assert model.price_label() == "$1.00/$2.00/1M"
 
 
+def test_fmt_price_shows_sub_cent_digits() -> None:
+    """Two decimals when they denote the price exactly; three when sub-cent
+    digits would be lost, so a detected change is never rendered as a
+    non-change ("input $0.26 -> $0.26")."""
+    assert core.fmt_price(None) == "?"
+    assert core.fmt_price(0.0) == "$0.00"
+    assert core.fmt_price(1.4) == "$1.40"
+    assert core.fmt_price(0.26) == "$0.26"
+    assert core.fmt_price(20.0) == "$20.00"
+    assert core.fmt_price(0.261) == "$0.261"
+    assert core.fmt_price(0.264) == "$0.264"
+
+
+def test_price_label_renders_sub_cent_prices() -> None:
+    model = core.CatalogModel(
+        id="x",
+        name="X",
+        mode="standard",
+        context_length=8,
+        pricing=core.Pricing(input=0.261, output=0.264),
+    )
+    assert model.price_label() == "$0.261/$0.264/1M"
+    missing_output = core.CatalogModel(
+        id="x", name="X", mode="standard", context_length=8, pricing=core.Pricing(input=0.261)
+    )
+    assert missing_output.price_label() == "?"
+
+
 def test_null_and_missing_efforts_share_the_empty_encoding() -> None:
     base: dict[str, object] = {
         "id": "x",

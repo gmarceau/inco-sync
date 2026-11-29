@@ -51,6 +51,24 @@ def catalog() -> list[core.CatalogModel]:
     return core.parse_catalog(CATALOG_PAYLOAD)
 
 
+def catalog_with_input_price(price: float) -> list[core.CatalogModel]:
+    """The glm-5.3 catalog entry carrying a given sub-cent input price.
+
+    Sub-cent prices are realistic (the live catalog lists a 0.26 cached_input),
+    and the change oracle compares exact floats, so a 0.261 -> 0.264 change is
+    really detected and must not render as "$0.26 -> $0.26".
+    """
+    return [
+        core.CatalogModel(
+            id="glm-5.3",
+            name="GLM 5.3",
+            mode="standard",
+            context_length=1048576,
+            pricing=core.Pricing(input=price, cached_input=0.26, output=4.4),
+        )
+    ]
+
+
 class FakeFetch:
     """Stands in for core.fetch_catalog: records its calls, returns a canned catalog."""
 
@@ -244,6 +262,63 @@ def test_check_reports_changes_since_previous_state(
     assert changes["added"] == ["kimi-k3.1-pro:fast"]
     assert changes["removed"] == []
     assert changes["price_changes"] == []
+
+
+def test_check_renders_sub_cent_price_changes_visibly(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """A detected sub-cent change must not print as a non-change: the human
+    report shows enough digits to tell $0.261 from $0.264 (fd9/dm3)."""
+    config_path = write_eca_config(tmp_path, {"glm-5.3": {"modelName": "glm-5.3"}})
+    state_path = tmp_path / "state.json"
+    monkeypatch.setattr(core, "fetch_catalog", FakeFetch(catalog_with_input_price(0.261)))
+    run_cli(monkeypatch, capsys, "check", "--config", str(config_path), "--state", str(state_path))
+    capsys.readouterr()  # discard the first report
+
+    monkeypatch.setattr(core, "fetch_catalog", FakeFetch(catalog_with_input_price(0.264)))
+    code = run_cli(
+        monkeypatch, capsys, "check", "--config", str(config_path), "--state", str(state_path)
+    )
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "input $0.261 -> $0.264" in out
+    assert "input $0.26 -> $0.26" not in out
+
+
+def test_check_json_keeps_raw_float_prices(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """--json carries price changes as raw floats; display formatting stays out of it."""
+    config_path = write_eca_config(tmp_path, {"glm-5.3": {"modelName": "glm-5.3"}})
+    state_path = tmp_path / "state.json"
+    monkeypatch.setattr(core, "fetch_catalog", FakeFetch(catalog_with_input_price(0.261)))
+    run_cli(monkeypatch, capsys, "check", "--config", str(config_path), "--state", str(state_path))
+    capsys.readouterr()
+
+    monkeypatch.setattr(core, "fetch_catalog", FakeFetch(catalog_with_input_price(0.264)))
+    code = run_cli(
+        monkeypatch,
+        capsys,
+        "check",
+        "--json",
+        "--config",
+        str(config_path),
+        "--state",
+        str(state_path),
+    )
+
+    assert code == 0
+    changes = json.loads(capsys.readouterr().out)["changes_since_last"]
+    assert changes["price_changes"] == [
+        {
+            "id": "glm-5.3",
+            "input_before": 0.261,
+            "output_before": 4.4,
+            "input_after": 0.264,
+            "output_after": 4.4,
+        }
+    ]
 
 
 # --- fix ---

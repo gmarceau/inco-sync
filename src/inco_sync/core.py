@@ -80,6 +80,22 @@ class Reasoning(BaseModel):
         return {} if value is None else value
 
 
+def fmt_price(price: float | None) -> str:
+    """The one USD-per-1M-token price formatter for all human output.
+
+    Two decimals when they denote the price exactly ($1.40, $0.26); three when
+    sub-cent digits would be lost ($0.261), so a detected price change never
+    prints as a non-change ("input $0.26 -> $0.26"). `--json` bypasses this
+    helper and carries raw floats.
+    """
+    if price is None:
+        return "?"
+    body = f"{price:.2f}"
+    if float(body) != price:
+        body = f"{price:.3f}"
+    return f"${body}"
+
+
 class CatalogModel(BaseModel):
     """One entry of Inco's /v1/models catalog, validated by pydantic.
 
@@ -124,7 +140,7 @@ class CatalogModel(BaseModel):
     def price_label(self) -> str:
         if self.input_price is None or self.output_price is None:
             return "?"
-        return f"${self.input_price:.2f}/${self.output_price:.2f}/1M"
+        return f"{fmt_price(self.input_price)}/{fmt_price(self.output_price)}/1M"
 
 
 def parse_catalog(payload: object) -> list[CatalogModel]:

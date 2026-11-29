@@ -71,10 +71,6 @@ def _softly(func: Callable[..., _T], /, *args: object) -> _T | None:
         return None
 
 
-def _fmt_price(price: float | None) -> str:
-    return "?" if price is None else f"${price:.2f}"
-
-
 def _key_scoped(api_key: str | None) -> bool:
     """Whether requests will carry a key; an explicit empty key is anonymous."""
     return bool(api_key)
@@ -170,11 +166,13 @@ def _print_report(context: ResolvedContext, snap: Snapshot) -> None:
             parts: list[str] = []
             if change.input_before != change.input_after:
                 parts.append(
-                    f"input {_fmt_price(change.input_before)} -> {_fmt_price(change.input_after)}"
+                    f"input {core.fmt_price(change.input_before)}"
+                    f" -> {core.fmt_price(change.input_after)}"
                 )
             if change.output_before != change.output_after:
                 parts.append(
-                    f"output {_fmt_price(change.output_before)} -> {_fmt_price(change.output_after)}"
+                    f"output {core.fmt_price(change.output_before)}"
+                    f" -> {core.fmt_price(change.output_after)}"
                 )
             print(f"  ~ {change.id} " + ", ".join(parts))
 
