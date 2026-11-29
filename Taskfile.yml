@@ -1,0 +1,16 @@
+version: "3"
+
+tasks:
+  default:
+    deps: [check]
+
+  check:
+    deps: [test, typecheck]
+
+  test:
+    cmds:
+      - uv run pytest
+
+  typecheck:
+    cmds:
+      - uv run mypy src tests

@@ -1,0 +1,29 @@
+[project]
+name = "inco-sync"
+version = "0.1.0"
+description = "Keep ECA's inco provider models in sync with Inco's live model catalog"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "plumbum>=1.8",
+]
+
+[project.scripts]
+inco-sync = "inco_sync.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.7,<1"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "mypy>=1.11",
+]
+
+[tool.pytest.ini_options]
+addopts = "-p no:cacheprovider"
+
+[tool.mypy]
+strict = true
+mypy_path = "src"

@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from inco_sync import core
+
+CATALOG_PAYLOAD: object = {
+    "object": "list",
+    "data": [
+        {
+            "id": "glm-5.3",
+            "object": "model",
+            "name": "GLM 5.3",
+            "mode": "standard",
+            "context_length": 1048576,
+            "pricing": {"input": 1.4, "cached_input": 0.26, "output": 4.4},
+            "reasoning": {
+                "modes": {"supported": ["enabled"], "default": "enabled"},
+                "efforts": {"supported": ["low", "high", "max"], "default": "max"},
+            },
+        },
+        {
+            "id": "kimi-k3.1-pro:fast",
+            "name": "Kimi K3.1 Pro (Fast)",
+            "mode": "fast",
+            "context_length": 1048576,
+            "pricing": {"input": 4.0, "cached_input": 0.2, "output": 20.0},
+            "reasoning": {"efforts": {"supported": ["low", "high", "max"]}},
+        },
+    ],
+}
+
+
+def write_config(tmp_path: Path, models: dict[str, object]) -> Path:
+    config: object = {
+        "providers": {"inco": {"api": "openai-chat", "models": models}},
+        "defaultModel": "inco/glm-5.3",
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def test_parse_catalog() -> None:
+    models = core.parse_catalog(CATALOG_PAYLOAD)
+    assert [model.id for model in models] == ["glm-5.3", "kimi-k3.1-pro:fast"]
+    glm = models[0]
+    assert glm.display_name == "GLM 5.3"
+    assert glm.mode == "standard"
+    assert glm.context_length == 1048576
+    assert glm.input_price == 1.4
+    assert glm.cached_input_price == 0.26
+    assert glm.output_price == 4.4
+    assert glm.efforts == ("low", "high", "max")
+    assert glm.price_label() == "$1.40/$4.40/1M"
+    assert models[1].mode == "fast"
+
+
+def test_parse_catalog_rejects_bad_payloads() -> None:
+    for bad in ("[]", '{"nope": 1}', '{"data": []}'):
+        try:
+            core.parse_catalog(json.loads(bad))
+        except core.SyncError:
+            pass
+        else:
+            raise AssertionError(f"expected SyncError for {bad}")
+
+
+def test_load_entries_alias_and_settings() -> None:
+    config: object = {
+        "providers": {
+            "inco": {
+                "models": {
+                    "glm-5.3": {
+                        "modelName": "glm-5.3",
+                        "variants": {"low": {"reasoning_effort": "low"}},
+                    },
+                    "aliased": {"modelName": "glm-5.3-flash:fast"},
+                    "bare": {},
+                }
+            }
+        }
+    }
+    entries = core.load_entries(config, "inco")
+    assert [(entry.key, entry.model_name) for entry in entries] == [
+        ("glm-5.3", "glm-5.3"),
+        ("aliased", "glm-5.3-flash:fast"),
+        ("bare", "bare"),
+    ]
+    settings = entries[0].settings["variants"]
+    assert isinstance(settings, dict)
+    assert settings["low"] == {"reasoning_effort": "low"}
+
+
+def test_diff() -> None:
+    catalog = core.parse_catalog(CATALOG_PAYLOAD)
+    entries = [
+        core.ConfigEntry(key="glm-5.3", model_name="glm-5.3", settings={}),
+        core.ConfigEntry(key="old", model_name="glm-5.3:fast", settings={}),
+    ]
+    drift = core.diff(entries, catalog)
+    assert [entry.key for entry in drift.dead] == ["old"]
+    assert [model.id for model in drift.missing] == ["kimi-k3.1-pro:fast"]
+    assert [entry.key for entry in drift.live] == ["glm-5.3"]
+    assert not drift.clean
+    assert core.diff(entries[:1], catalog).clean
+
+
+def test_apply_fix_preserves_settings_and_writes_backup(tmp_path: Path) -> None:
+    models: dict[str, object] = {
+        "glm-5.3": {
+            "modelName": "glm-5.3",
+            "variants": {"low": {"reasoning_effort": "low"}},
+        },
+        "glm-5.3:fast": {"modelName": "glm-5.3:fast"},
+    }
+    path = write_config(tmp_path, models)
+    original = path.read_text(encoding="utf-8")
+    catalog = core.parse_catalog(CATALOG_PAYLOAD)
+
+    drift = core.diff(core.load_entries(core.load_config(path), "inco"), catalog)
+    plan = core.plan_fix(drift)
+    backup = core.apply_fix(path, "inco", plan)
+
+    assert backup.exists()
+    assert backup.read_text(encoding="utf-8") == original
+
+    new_config = core.load_config(path)
+    after = core.load_entries(new_config, "inco")
+    assert [entry.key for entry in after] == ["glm-5.3", "kimi-k3.1-pro:fast"]
+    assert after[0].model_name == "glm-5.3"
+    settings = after[0].settings["variants"]
+    assert isinstance(settings, dict)
+    assert settings["low"] == {"reasoning_effort": "low"}
+    assert after[1].model_name == "kimi-k3.1-pro:fast"
+    assert after[1].settings == {"modelName": "kimi-k3.1-pro:fast"}
+    assert new_config["defaultModel"] == "inco/glm-5.3"
+
+    # applying again is a no-op
+    drift_again = core.diff(after, catalog)
+    assert core.plan_fix(drift_again).empty
+
+
+def test_plan_fix_without_additions() -> None:
+    catalog = core.parse_catalog(CATALOG_PAYLOAD)
+    entries = [core.ConfigEntry(key="old", model_name="glm-5.3:fast", settings={})]
+    drift = core.diff(entries, catalog)
+    plan = core.plan_fix(drift, add_missing=False)
+    assert [entry.key for entry in plan.removals] == ["old"]
+    assert plan.additions == ()
+
+
+def test_resolve_api_key_file_ref(tmp_path: Path) -> None:
+    key_file = tmp_path / "inco.key"
+    key_file.write_text("sk-inco-test\n", encoding="utf-8")
+    config: object = {
+        "providers": {"inco": {"key": f"${{file:{key_file}}}", "models": {}}}
+    }
+    assert core.resolve_api_key(config, "inco") == "sk-inco-test"
+
+
+def test_resolve_api_key_plain_and_missing() -> None:
+    config: object = {"providers": {"inco": {"key": "sk-plain", "models": {}}}}
+    assert core.resolve_api_key(config, "inco") == "sk-plain"
+    empty: object = {"providers": {"inco": {"models": {}}}}
+    assert core.resolve_api_key(empty, "inco") is None
+
+
+def test_urls() -> None:
+    assert core.catalog_url("https://api.inco.ai") == "https://api.inco.ai/v1/models"
+    assert core.catalog_url("https://api.inco.ai/v1/") == "https://api.inco.ai/v1/models"
+    assert core.chat_url("https://api.inco.ai") == "https://api.inco.ai/v1/chat/completions"
+    assert core.chat_url("https://api.inco.ai/v1") == "https://api.inco.ai/v1/chat/completions"
+
+
+def test_catalog_changes() -> None:
+    old = [
+        core.CatalogModel("a", "A", "standard", None, 1.0, None, 2.0, ()),
+        core.CatalogModel("gone", "G", "standard", None, 1.0, None, 2.0, ()),
+    ]
+    new = [
+        core.CatalogModel("a", "A", "standard", None, 1.5, None, 2.0, ()),
+        core.CatalogModel("b", "B", "fast", None, 0.1, None, 0.2, ()),
+    ]
+    change = core.catalog_changes(old, new)
+    assert change is not None
+    assert [model.id for model in change.added] == ["b"]
+    assert change.removed == ("gone",)
+    assert [(c.id, c.before, c.after) for c in change.price_changes] == [
+        ("a", (1.0, 2.0), (1.5, 2.0))
+    ]
+    assert core.catalog_changes(None, new) is None
+
+
+def test_state_roundtrip(tmp_path: Path) -> None:
+    state = tmp_path / "catalog.json"
+    catalog = core.parse_catalog(CATALOG_PAYLOAD)
+    core.save_state(state, catalog)
+    loaded = core.load_state(state)
+    assert loaded == catalog
+    assert core.state_fetched_at(state) is not None
+    assert core.load_state(tmp_path / "missing.json") is None
