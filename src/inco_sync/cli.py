@@ -4,30 +4,195 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from typing import TypeVar
 
 from plumbum import cli
+from pydantic import ValidationError
 
-from . import config, core
+from . import __version__, config, core
+from .config import Settings
 
 EXIT_OK = 0
 EXIT_DRIFT = 1
 EXIT_ERROR = 2
+EXIT_INTERRUPT = 130
+
+_T = TypeVar("_T")
+
+
+@dataclass(frozen=True)
+class ResolvedContext:
+    """Everything a command needs, resolved once from settings, flags, and ECA's config.
+
+    Loading it once per command keeps the settings yml files parsed exactly
+    once (the CLI used to re-load them up to three times per run). Fields
+    follow the resolution precedence; a flag given as an empty string is an
+    explicit override, not a fall-through to the next layer.
+    """
+
+    config_path: Path
+    provider_name: str
+    eca_config: dict[str, object] | None
+    entries: list[core.ConfigEntry]
+    api_key: str | None
+    base_url: str
+    settings: Settings
+    timeout: int
+    state_path: Path
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """One fetch-diff-save pass: the live catalog, the drift, and what changed."""
+
+    catalog: list[core.CatalogModel]
+    drift: core.Drift
+    changes: core.CatalogChange | None
+    fetched_at: datetime | None
+
+
+def _softly(func: Callable[..., _T], /, *args: object) -> _T | None:
+    """Call func(*args), degrading to None when it fails with a SyncError.
+
+    The lenient half of the shared resolver: `catalog` keeps working when
+    ECA's config is missing or half-broken, instead of failing the command.
+    """
+    try:
+        return func(*args)
+    except core.SyncError:
+        return None
+
+
+def _fmt_price(price: float | None) -> str:
+    return "?" if price is None else f"${price:.2f}"
+
+
+def _key_scoped(api_key: str | None) -> bool:
+    """Whether requests will carry a key; an explicit empty key is anonymous."""
+    return bool(api_key)
+
+
+def _model_json(model: core.CatalogModel) -> dict[str, object]:
+    """The single JSON shape of a catalog model: the API's nested form.
+
+    `check --json` and `catalog --json` spell the same entity, so both go
+    through here — `model_dump`'s nested `pricing` / `reasoning` blocks, the
+    shape Inco's API sends, never flattened price keys.
+    """
+    payload: dict[str, object] = model.model_dump(mode="json")
+    return payload
+
+
+def _snapshot(context: ResolvedContext) -> Snapshot:
+    """Fetch the live catalog, diff it against the entries, persist it as state.
+
+    The pipeline check and fix share: fetch, diff, compare against the previous
+    state (loaded before saving, so changes are since-last-run), then save the
+    fresh catalog as the new state.
+    """
+    catalog = core.fetch_catalog(context.base_url, context.api_key, context.timeout)
+    drift = core.diff(context.entries, catalog)
+    state = core.load_state(context.state_path)
+    previous = state.models if state is not None else None
+    changes = core.catalog_changes(previous, catalog)
+    fetched_at = state.fetched_at if state is not None else None
+    core.save_state(context.state_path, catalog)
+    return Snapshot(catalog=catalog, drift=drift, changes=changes, fetched_at=fetched_at)
+
+
+def _json_report(context: ResolvedContext, snap: Snapshot) -> dict[str, object]:
+    """Build the machine-readable report of one check run."""
+    drift = snap.drift
+    changes = snap.changes
+    report: dict[str, object] = {
+        "catalog_url": core.catalog_url(context.base_url),
+        "key_scoped": _key_scoped(context.api_key),
+        "catalog_count": len(snap.catalog),
+        "live": [entry.model_name for entry in drift.live],
+        "dead": [{"entry": entry.key, "model": entry.model_name} for entry in drift.dead],
+        "missing": [_model_json(model) for model in drift.missing],
+        "changes_since_last": None
+        if changes is None
+        else {
+            "added": [model.id for model in changes.added],
+            "removed": list(changes.removed),
+            "price_changes": [
+                {
+                    "id": change.id,
+                    "input_before": change.input_before,
+                    "output_before": change.output_before,
+                    "input_after": change.input_after,
+                    "output_after": change.output_after,
+                }
+                for change in changes.price_changes
+            ],
+        },
+    }
+    return report
+
+
+def _print_report(context: ResolvedContext, snap: Snapshot) -> None:
+    """Print the human-readable report of one check run."""
+    drift = snap.drift
+    changes = snap.changes
+    scope = "key-scoped" if _key_scoped(context.api_key) else "public"
+    print(f"catalog: {len(snap.catalog)} models from {core.catalog_url(context.base_url)} ({scope})")
+    if drift.dead:
+        print("\ndead entries (configured, but gone from the catalog):")
+        for entry in drift.dead:
+            print(f"  x {entry.key} (sends {entry.model_name!r})")
+    if drift.missing:
+        print("\navailable in catalog, not configured:")
+        for model in drift.missing:
+            print(f"  + {model.id}  {model.price_label()}")
+    total = len(drift.live) + len(drift.dead)
+    print(f"\n{len(drift.live)}/{total} configured entries live")
+    if changes is not None and (changes.added or changes.removed or changes.price_changes):
+        when = (
+            snap.fetched_at.strftime("%Y-%m-%d %H:%M:%S %Z")
+            if snap.fetched_at is not None
+            else "time unknown"
+        )
+        print(f"\ncatalog changes since last check ({when}):")
+        for model in changes.added:
+            print(f"  + {model.id}")
+        for model_id in changes.removed:
+            print(f"  - {model_id}")
+        for change in changes.price_changes:
+            parts: list[str] = []
+            if change.input_before != change.input_after:
+                parts.append(
+                    f"input {_fmt_price(change.input_before)} -> {_fmt_price(change.input_after)}"
+                )
+            if change.output_before != change.output_after:
+                parts.append(
+                    f"output {_fmt_price(change.output_before)} -> {_fmt_price(change.output_after)}"
+                )
+            print(f"  ~ {change.id} " + ", ".join(parts))
 
 
 class IncoSyncApp(cli.Application):
     """Keep ECA's inco provider models in sync with Inco's live catalog.
 
     exit codes: 0 = clean, 1 = drift (dead entries / failed pings),
-    2 = error (CLIError printed to stderr by the top-level entry point)
+    2 = error (CLIError printed to stderr by the top-level entry point),
+    130 = interrupted (Ctrl-C)
     """
 
-    VERSION = "0.1.0"
+    VERSION = __version__
 
 
 class CommonApp(cli.Application):
+    """The flags every command takes: where to find settings, the config, and the API."""
+
     config = cli.SwitchAttr(
         "--config",
         str,
@@ -47,7 +212,10 @@ class CommonApp(cli.Application):
         help="Inco API base URL (default: the provider's url from ECA's config)",
     )
     api_key = cli.SwitchAttr(
-        "--api-key", str, default=None, help="API key override (default: resolved from ECA config)"
+        "--api-key",
+        str,
+        default=None,
+        help="API key override ('' forces anonymous; default: resolved from ECA config)",
     )
     timeout = cli.SwitchAttr(
         "--timeout",
@@ -55,20 +223,18 @@ class CommonApp(cli.Application):
         default=None,
         help="HTTP timeout in seconds (default: timeout from config/default.yml)",
     )
-    state = cli.SwitchAttr(
-        "--state",
-        str,
-        default=None,
-        help="State file path (default: state_path from config/default.yml)",
-    )
 
-    def _resolve(
-        self,
-    ) -> tuple[Path, str, dict[str, object], list[core.ConfigEntry], str | None, str]:
-        """Load the settings, the ECA config, its entries, the key, and the base URL.
+    def _resolve(self, lenient: bool = False, state: str | None = None) -> ResolvedContext:
+        """Resolve flags, ECA's config, and the settings yml once, into a ResolvedContext.
 
-        Precedence: CLI flag > config/local.yml > config/default.yml; the base
-        URL additionally prefers the provider's `url` from ECA's config.
+        Precedence, per value: a CLI flag > ECA's config (the provider's key
+        and url) > config/default.yml overlaid by config/local.yml. A flag
+        given as an empty string is an explicit override, not a fall-through,
+        so `--api-key ""` forces anonymous requests instead of resolving the
+        ECA config's key (there is no api-key setting in the yml files). In
+        lenient mode, a missing or broken ECA config degrades to the yml
+        defaults and an anonymous key instead of raising, so `catalog` works
+        before ECA is even configured.
         """
         settings = config.load_settings()
         config_path = (
@@ -77,125 +243,103 @@ class CommonApp(cli.Application):
             else settings.eca_config_path
         )
         provider_name = self.provider if self.provider is not None else settings.provider
-        eca_config = core.load_config(config_path)
-        entries = core.load_entries(eca_config, provider_name)
-        api_key = self.api_key or core.resolve_api_key(eca_config, provider_name)
-        base_url = (
-            self.base_url
-            or core.provider_url(eca_config, provider_name)
-            or settings.base_url
+
+        eca_config: dict[str, object] | None
+        entries: list[core.ConfigEntry]
+        api_key: str | None
+        base_url: str | None
+        if lenient:
+            eca_config = _softly(core.load_config, config_path)
+            soft_entries = _softly(core.load_entries, eca_config, provider_name)
+            entries = soft_entries if soft_entries is not None else []
+            api_key = (
+                self.api_key
+                if self.api_key is not None
+                else _softly(core.resolve_api_key, eca_config, provider_name)
+            )
+            base_url = (
+                self.base_url
+                if self.base_url is not None
+                else _softly(core.provider_url, eca_config, provider_name)
+            )
+        else:
+            eca_config = core.load_config(config_path)
+            entries = core.load_entries(eca_config, provider_name)
+            api_key = (
+                self.api_key
+                if self.api_key is not None
+                else core.resolve_api_key(eca_config, provider_name)
+            )
+            base_url = (
+                self.base_url
+                if self.base_url is not None
+                else core.provider_url(eca_config, provider_name)
+            )
+        if base_url is None:
+            base_url = settings.base_url
+
+        state_path = Path(state).expanduser() if state is not None else settings.state_path
+        return ResolvedContext(
+            config_path=config_path,
+            provider_name=provider_name,
+            eca_config=eca_config,
+            entries=entries,
+            api_key=api_key,
+            base_url=base_url,
+            settings=settings,
+            timeout=self._validated_timeout(settings),
+            state_path=state_path,
         )
-        return config_path, provider_name, eca_config, entries, api_key, base_url
 
-    def _state_path(self) -> Path:
-        if self.state is not None:
-            return Path(self.state).expanduser()
-        return config.load_settings().state_path
+    def _validated_timeout(self, settings: Settings) -> int:
+        """The effective timeout; a --timeout override is validated through Settings.
 
-    def _timeout(self) -> int:
-        if self.timeout is not None:
-            return self.timeout
-        return config.load_settings().timeout
+        Routing the flag through the Settings model keeps its gt=0 constraint
+        single-sourced, so `--timeout -5` fails here with a clean CLIError
+        (exit 2) instead of reaching urlopen and raising a raw ValueError.
+        """
+        if self.timeout is None:
+            return settings.timeout
+        try:
+            overridden = Settings.model_validate(
+                {**settings.model_dump(), "timeout": self.timeout}
+            )
+        except ValidationError as error:
+            raise core.CLIError(
+                f"--timeout must be an integer greater than 0 (got {self.timeout})"
+            ) from error
+        return overridden.timeout
 
 
-def _fmt_price(price: float | None) -> str:
-    return "?" if price is None else f"${price:.2f}"
+class StatefulApp(CommonApp):
+    """Commands that persist the catalog snapshot between runs, hence --state."""
+
+    state = cli.SwitchAttr(
+        "--state",
+        str,
+        default=None,
+        help="State file path (default: state_path from config/default.yml)",
+    )
 
 
 @IncoSyncApp.subcommand("check")
-class CheckApp(CommonApp):
+class CheckApp(StatefulApp):
     """Diff ECA's configured models against the live catalog. Exit 1 on dead entries."""
 
     json_output = cli.Flag("--json", help="Machine-readable JSON output")
 
     def main(self) -> int:
-        _, _, _, entries, api_key, base_url = self._resolve()
-        catalog = core.fetch_catalog(base_url, api_key, self._timeout())
-        drift = core.diff(entries, catalog)
-        state_path = self._state_path()
-        state = core.load_state(state_path)
-        previous = state.models if state is not None else None
-        changes = core.catalog_changes(previous, catalog)
-        fetched_at = state.fetched_at if state is not None else None
-        core.save_state(state_path, catalog)
-
+        context = self._resolve(state=self.state)
+        snap = _snapshot(context)
         if self.json_output:
-            report: object = {
-                "catalog_url": core.catalog_url(base_url),
-                "key_scoped": api_key is not None,
-                "catalog_count": len(catalog),
-                "live": [entry.model_name for entry in drift.live],
-                "dead": [
-                    {"entry": entry.key, "model": entry.model_name} for entry in drift.dead
-                ],
-                "missing": [
-                    {
-                        "id": model.id,
-                        "input_price": model.input_price,
-                        "output_price": model.output_price,
-                    }
-                    for model in drift.missing
-                ],
-                "changes_since_last": None
-                if changes is None
-                else {
-                    "added": [model.id for model in changes.added],
-                    "removed": list(changes.removed),
-                    "price_changes": [
-                        {
-                            "id": change.id,
-                            "input_before": change.input_before,
-                            "output_before": change.output_before,
-                            "input_after": change.input_after,
-                            "output_after": change.output_after,
-                        }
-                        for change in changes.price_changes
-                    ],
-                },
-            }
-            print(json.dumps(report, indent=2))
+            print(json.dumps(_json_report(context, snap), indent=2))
         else:
-            scope = "key-scoped" if api_key else "public"
-            print(f"catalog: {len(catalog)} models from {core.catalog_url(base_url)} ({scope})")
-            if drift.dead:
-                print("\ndead entries (configured, but gone from the catalog):")
-                for entry in drift.dead:
-                    print(f"  x {entry.key} (sends {entry.model_name!r})")
-            if drift.missing:
-                print("\navailable in catalog, not configured:")
-                for model in drift.missing:
-                    print(f"  + {model.id}  {model.price_label()}")
-            total = len(drift.live) + len(drift.dead)
-            print(f"\n{len(drift.live)}/{total} configured entries live")
-            if changes is not None and (
-                changes.added or changes.removed or changes.price_changes
-            ):
-                when = (
-                    fetched_at.strftime("%Y-%m-%d %H:%M:%S %Z")
-                    if fetched_at is not None
-                    else "time unknown"
-                )
-                print(f"\ncatalog changes since last check ({when}):")
-                for model in changes.added:
-                    print(f"  + {model.id}")
-                for model_id in changes.removed:
-                    print(f"  - {model_id}")
-                for change in changes.price_changes:
-                    parts = []
-                    if change.input_before != change.input_after:
-                        parts.append(
-                            f"input {_fmt_price(change.input_before)} -> {_fmt_price(change.input_after)}"
-                        )
-                    if change.output_before != change.output_after:
-                        parts.append(
-                            f"output {_fmt_price(change.output_before)} -> {_fmt_price(change.output_after)}"
-                        )
-                    print(f"  ~ {change.id} " + ", ".join(parts))
-        return EXIT_OK if drift.clean else EXIT_DRIFT
+            _print_report(context, snap)
+        return EXIT_OK if snap.drift.clean else EXIT_DRIFT
 
 
 @IncoSyncApp.subcommand("fix")
-class FixApp(CommonApp):
+class FixApp(StatefulApp):
     """Rewrite ECA's config to match the catalog (backs up the file first)."""
 
     yes = cli.Flag("--yes", help="Apply without asking")
@@ -203,17 +347,15 @@ class FixApp(CommonApp):
     no_add = cli.Flag("--no-add", help="Only remove dead entries; do not add new models")
 
     def main(self) -> int:
-        config_path, provider_name, _, entries, api_key, base_url = self._resolve()
-        catalog = core.fetch_catalog(base_url, api_key, self._timeout())
-        drift = core.diff(entries, catalog)
-        plan = core.plan_fix(drift, add_missing=not self.no_add)
-        core.save_state(self._state_path(), catalog)
+        context = self._resolve(state=self.state)
+        snap = _snapshot(context)
+        plan = core.plan_fix(snap.drift, add_missing=not self.no_add)
 
         if plan.empty:
             print("nothing to do: config matches the catalog")
             return EXIT_OK
 
-        print(f"plan for {config_path} (provider {provider_name!r}):")
+        print(f"plan for {context.config_path} (provider {context.provider_name!r}):")
         for entry in plan.removals:
             print(f"  - remove {entry.key} (sends {entry.model_name!r}, no longer in catalog)")
         for model in plan.additions:
@@ -231,8 +373,8 @@ class FixApp(CommonApp):
                 print("aborted: config left unchanged")
                 return EXIT_DRIFT
 
-        backup = core.apply_fix(config_path, provider_name, plan)
-        print(f"\nrewrote {config_path} (backup: {backup})")
+        backup = core.apply_fix(context.config_path, context.provider_name, plan)
+        print(f"\nrewrote {context.config_path} (backup: {backup})")
         print("ECA hot-reloads model entries: new chats can use them immediately.")
         return EXIT_OK
 
@@ -246,22 +388,25 @@ class PingApp(CommonApp):
     )
 
     def main(self) -> int:
-        _, _, _, entries, api_key, base_url = self._resolve()
-        if api_key is None:
+        context = self._resolve()
+        api_key = context.api_key
+        if not api_key:
             raise core.CLIError("no API key resolved (ping needs authenticated requests)")
 
-        selected = entries
+        selected = context.entries
         if self.models:
             wanted = set(self.models)
             selected = [
-                entry for entry in entries if entry.key in wanted or entry.model_name in wanted
+                entry
+                for entry in context.entries
+                if entry.key in wanted or entry.model_name in wanted
             ]
         if not selected:
             raise core.CLIError("no matching entries")
 
         failures = 0
         for entry in selected:
-            result = core.ping(base_url, api_key, entry.model_name, self._timeout())
+            result = core.ping(context.base_url, api_key, entry.model_name, context.timeout)
             mark = "OK  " if result.ok else "FAIL"
             detail = f"  {result.detail}" if result.detail else ""
             status = result.status if result.status is not None else "---"
@@ -278,45 +423,32 @@ class CatalogApp(CommonApp):
     json_output = cli.Flag("--json", help="Machine-readable JSON output")
 
     def main(self) -> int:
-        settings = config.load_settings()
-        provider_name = self.provider if self.provider is not None else settings.provider
-        eca_config: object = None
-        config_path = (
-            Path(self.config).expanduser()
-            if self.config is not None
-            else settings.eca_config_path
-        )
-        if config_path.exists():
-            try:
-                eca_config = core.load_config(config_path)
-            except core.SyncError:
-                eca_config = None
-        api_key = self.api_key
-        if api_key is None and isinstance(eca_config, dict):
-            try:
-                api_key = core.resolve_api_key(eca_config, provider_name)
-            except core.SyncError:
-                api_key = None
-        base_url = self.base_url
-        if base_url is None and isinstance(eca_config, dict):
-            base_url = core.provider_url(eca_config, provider_name)
-        if base_url is None:
-            base_url = settings.base_url
-        catalog = core.fetch_catalog(base_url, api_key, self._timeout())
+        context = self._resolve(lenient=True)
+        catalog = core.fetch_catalog(context.base_url, context.api_key, context.timeout)
 
         if self.json_output:
-            payload: object = [model.model_dump(mode="json") for model in catalog]
+            payload: object = [_model_json(model) for model in catalog]
             print(json.dumps(payload, indent=2))
             return EXIT_OK
         for model in catalog:
-            context = model.context_length if model.context_length is not None else "?"
-            print(f"{model.id:<28} {model.mode:<9} ctx={context}  {model.price_label()}")
+            context_length = model.context_length if model.context_length is not None else "?"
+            print(f"{model.id:<28} {model.mode:<9} ctx={context_length}  {model.price_label()}")
         return EXIT_OK
 
 
 def main() -> None:
+    """Run the app; translate interrupts, broken pipes, and user errors to exit codes."""
     try:
         IncoSyncApp.run()
+    except KeyboardInterrupt:
+        sys.exit(EXIT_INTERRUPT)
+    except BrokenPipeError:
+        # Our piped output's reader closed early: exit quietly. Pointing stdout
+        # at devnull keeps the interpreter's final flush from raising (and
+        # printing "Exception ignored" noise) on the way out.
+        with contextlib.suppress(OSError, ValueError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
     except core.CLIError as error:
         print(f"error: {error}", file=sys.stderr)
         sys.exit(EXIT_ERROR)
