@@ -7,9 +7,9 @@ license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
+    "misty-config",
     "plumbum>=1.8",
     "pydantic>=2",
-    "pyyaml>=6",
 ]
 
 [project.scripts]
@@ -23,7 +23,6 @@ build-backend = "uv_build"
 dev = [
     "pytest>=8.0",
     "mypy>=1.11",
-    "types-pyyaml>=6.0.12.20261122",
 ]
 
 [tool.pytest.ini_options]
@@ -38,3 +37,6 @@ plugins = ["pydantic.mypy"]
 init_forbid_extra = true
 init_typed = true
 warn_required_dynamic_aliases = true
+
+[tool.uv.sources]
+misty-config = { git = "https://github.com/gmarceau/misty-config-py", tag = "v0.2.0" }

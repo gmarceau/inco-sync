@@ -16,9 +16,11 @@ import json
 import sys
 from pathlib import Path
 
+import misty_config
 import pytest
 
-from inco_sync import __version__, cli, config, core
+from inco_sync import __version__, cli, core
+from inco_sync.config import Settings
 
 CATALOG_PAYLOAD: object = {
     "object": "list",
@@ -491,14 +493,14 @@ def test_settings_are_loaded_once_per_command(
         "retired-model": {"modelName": "retired-model"},
     }
     config_path = write_eca_config(tmp_path, models, key="sk-from-config")
-    real_load_settings = config.load_settings
-    loads: list[Path | None] = []
+    real_load = misty_config.load
+    loads: list[Path] = []
 
-    def counting_load_settings(directory: Path | None = None) -> config.Settings:
+    def counting_load(directory: Path, model: type[Settings]) -> Settings:
         loads.append(directory)
-        return real_load_settings(directory)
+        return real_load(directory, model)
 
-    monkeypatch.setattr(config, "load_settings", counting_load_settings)
+    monkeypatch.setattr(misty_config, "load", counting_load)
     monkeypatch.setattr(
         core, "ping", FakePing({"glm-5.3": ping_result(True), "retired-model": ping_result(False)})
     )
@@ -506,7 +508,7 @@ def test_settings_are_loaded_once_per_command(
     code = run_cli(monkeypatch, capsys, "ping", "--config", str(config_path))
 
     assert code == 1  # one of the two pings failed
-    assert loads == [None]
+    assert len(loads) == 1
 
 
 # --- catalog ---

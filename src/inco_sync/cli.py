@@ -14,10 +14,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import TypeVar
 
+import misty_config
 from plumbum import cli
 from pydantic import ValidationError
 
-from . import __version__, config, core
+from . import __version__, core
 from .config import Settings
 
 EXIT_OK = 0
@@ -181,7 +182,8 @@ class IncoSyncApp(cli.Application):
     """Keep ECA's inco provider models in sync with Inco's live catalog.
 
     exit codes: 0 = clean, 1 = drift (dead entries / failed pings),
-    2 = error (CLIError printed to stderr by the top-level entry point),
+    2 = error (CLIError or misty_config.ConfigError, printed to stderr by the
+    top-level entry point),
     130 = interrupted (Ctrl-C)
     """
 
@@ -234,7 +236,7 @@ class CommonApp(cli.Application):
         defaults and an anonymous key instead of raising, so `catalog` works
         before ECA is even configured.
         """
-        settings = config.load_settings()
+        settings = misty_config.load(misty_config.find_config_dir(__file__), Settings)
         config_path = (
             Path(self.config).expanduser()
             if self.config is not None
@@ -447,7 +449,7 @@ def main() -> None:
         with contextlib.suppress(OSError, ValueError):
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         sys.exit(1)
-    except core.CLIError as error:
+    except (core.CLIError, misty_config.ConfigError) as error:
         print(f"error: {error}", file=sys.stderr)
         sys.exit(EXIT_ERROR)
 

@@ -46,14 +46,17 @@ The API key is resolved from the provider's `key` in ECA's config (`${file:...}`
 or a plain string) and is never printed. `check` and `catalog` also work without a key (public
 catalog); `ping` needs one.
 
-Errors raise `CLIError` subclasses — `ConfigError` for the settings files, `SyncError` for
-ECA-config/API failures — which the top-level entry point prints to stderr and exits 2 for.
+Errors — `misty_config.ConfigError` for the settings files, `CLIError` / `SyncError` for
+ECA-config/API failures — are printed to stderr by the top-level entry point, which exits 2.
 
 ## Configuration: `config/default.yml` + `config/local.yml`
 
+Settings are loaded with [misty-config](https://github.com/gmarceau/misty-config-py).
 Project settings live in `config/default.yml` (committed). A gitignored
-`config/local.yml` overlays it **per key** with a `ChainMap` — a key there fully
-replaces the same key in `default.yml` (no deep merge). CLI flags win over both:
+`config/local.yml` is deep-merged over it (all current keys are scalars, so a
+key in `local.yml` simply replaces the default). A value of the exact form
+`${VAR}` is read from the environment; an unset variable is an error. CLI flags
+win over both:
 
 ```text
 --config/--provider/--state/--timeout/--base-url  >  config/local.yml  >  config/default.yml
